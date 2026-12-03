@@ -1,11 +1,14 @@
 import React from "react";
 import OptimizedImage from "../components/OptimizedImage";
+import DiscountRulesEditor from "../components/DiscountRulesEditor";
+import { showToast } from "../components/ToastContainer";
 import {
   Users, Search, X, Crown, Lock, Trash2,
   Bell, MessageCircle, Wallet, ShoppingBag, Send,
   User, Mail, Phone, Calendar, Share2, ChevronDown,
   ChevronUp, SlidersHorizontal, Star, MoreHorizontal, ChevronLeft,
   Percent, Power, PowerOff, History, ArrowDownCircle, ArrowUpCircle,
+  Award, Check,
 } from "lucide-react";
 
 interface AdminUsersPageProps {
@@ -72,11 +75,39 @@ const AdminUsersPage = ({
 
   // إعدادات الـ API الخاصة بالمستخدم (نسبة خصم مخصصة + تفعيل/تعطيل)
   const [apiDiscountPanelId, setApiDiscountPanelId] = React.useState<number | null>(null);
+  const [storeDiscountPanelId, setStoreDiscountPanelId] = React.useState<number | null>(null); // [USER-RULES]
   const [apiTokenInfo, setApiTokenInfo] = React.useState<Record<number, any>>({});
   const [apiLoading, setApiLoading] = React.useState<number | null>(null);
   const [apiDiscountVal, setApiDiscountVal] = React.useState("");
   const [apiSaving, setApiSaving] = React.useState(false);
   const [apiError, setApiError] = React.useState<string | null>(null);
+
+  // نظام الرتب — منح رتبة يدوياً
+  const [rankPanelId, setRankPanelId] = React.useState<number | null>(null);
+  const [ranks, setRanks] = React.useState<any[]>([]);
+  const [ranksLoading, setRanksLoading] = React.useState(false);
+  const [rankSaving, setRankSaving] = React.useState(false);
+  const loadRanks = async () => {
+    setRanksLoading(true);
+    try {
+      const res = await adminFetch("/api/admin/ranks");
+      const data = await res.json();
+      setRanks(Array.isArray(data) ? data.filter((r: any) => r.is_active) : []);
+    } catch { setRanks([]); }
+    setRanksLoading(false);
+  };
+  const grantRank = async (userId: number, rankId: number | null) => {
+    setRankSaving(true);
+    try {
+      const res = await adminFetch(`/api/admin/users/${userId}/rank`, { method: "POST", body: JSON.stringify({ rankId }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast(data?.error || "فشل منح الرتبة", "error"); setRankSaving(false); return; }
+      showToast("تم تحديث رتبة المستخدم", "success");
+      setRankPanelId(null);
+      fetchAdminUsers();
+    } catch { showToast("خطأ في الاتصال", "error"); }
+    setRankSaving(false);
+  };
 
   const vipCount = adminUsers.filter(u => u.is_vip).length;
   const bannedCount = adminUsers.filter(u => u.is_banned).length;
@@ -252,6 +283,17 @@ const AdminUsersPage = ({
     return null;
   };
 
+  const rankBadge = (u: any) => {
+    const r = ranks.find((x: any) => String(x.id) === String(u.rank_id));
+    if (!r) return null;
+    return (
+      <span className="text-[9px] font-black px-1.5 py-0.5 rounded flex items-center gap-0.5" style={{ backgroundColor: `${r.color}22`, color: r.color }}>
+        <Award size={8}/> {r.name}
+      </span>
+    );
+  };
+  React.useEffect(() => { if (ranks.length === 0) loadRanks(); }, []);
+
   return (
     <div className="space-y-3" dir="rtl">
 
@@ -375,6 +417,7 @@ const AdminUsersPage = ({
                     <div className="flex items-center gap-1.5">
                       <p className="font-bold text-sm text-gray-800 truncate">{u.name}</p>
                       {statusBadge(u)}
+                      {rankBadge(u)}
                     </div>
                     <p className="text-[10px] text-gray-400 truncate">{u.email}</p>
                     <div className="flex items-center gap-2 mt-0.5">
@@ -443,12 +486,51 @@ const AdminUsersPage = ({
                     </button>
                     <button onClick={() => { setApiDiscountPanelId(apiDiscountPanelId === u.id ? null : u.id); setApiError(null); loadApiToken(u.id); }}
                       className="flex items-center justify-center gap-1 bg-teal-50 text-teal-700 py-2 rounded-md text-[11px] font-bold active:scale-95 border border-teal-100">
-                      <Percent size={11}/> نسبة خصم API
+                      <Percent size={11}/> قواعد خصم API
+                    </button>
+                    <button onClick={() => setStoreDiscountPanelId(storeDiscountPanelId === u.id ? null : u.id)}
+                      className="flex items-center justify-center gap-1 bg-amber-50 text-amber-700 py-2 rounded-md text-[11px] font-bold active:scale-95 border border-amber-100">
+                      <Percent size={11}/> خصم المتجر الخاص
                     </button>
                     <button onClick={() => toggleApiEnabled(u.id)}
                       className={`flex items-center justify-center gap-1 py-2 rounded-md text-[11px] font-bold active:scale-95 border ${apiTokenInfo[u.id]?.enabled === false ? "bg-green-50 text-green-700 border-green-100" : "bg-gray-100 text-gray-600 border-gray-200"}`}>
                       {apiTokenInfo[u.id]?.enabled === false ? <><Power size={11}/> تفعيل API</> : <><PowerOff size={11}/> تعطيل API</>}
                     </button>
+                    <button onClick={() => { setRankPanelId(rankPanelId === u.id ? null : u.id); setRankSaving(false); if (ranks.length === 0) loadRanks(); }}
+                      className="col-span-2 flex items-center justify-center gap-1 bg-[var(--brand)]/10 text-[var(--brand)] py-2 rounded-md text-[11px] font-bold active:scale-95 border border-[var(--brand)]/20">
+                      <Award size={11}/> منح رتبة
+                    </button>
+                  </div>
+                )}
+
+                {/* نافذة منح رتبة */}
+                {rankPanelId === u.id && (
+                  <div className="border-t border-[var(--brand)]/20 bg-[var(--brand)]/5 px-3 py-2.5 space-y-2">
+                    <p className="text-[11px] font-black text-gray-700">اختر الرتبة التي تريد منحها لـ {u.name}</p>
+                    {ranksLoading ? (
+                      <p className="text-center text-xs text-gray-400 py-2">جاري التحميل...</p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <button
+                          onClick={() => grantRank(u.id, null)}
+                          disabled={rankSaving}
+                          className={`w-full flex items-center justify-between px-3 py-2 rounded-md text-[11px] font-bold border ${!u.manual_rank_id ? "bg-gray-700 text-white border-gray-700" : "bg-white text-gray-600 border-gray-200"}`}>
+                          <span>تلقائي (حسب إجمالي الشحن)</span>
+                          {!u.manual_rank_id && <Check size={12} />}
+                        </button>
+                        {ranks.map((r: any) => (
+                          <button
+                            key={r.id}
+                            onClick={() => grantRank(u.id, r.id)}
+                            disabled={rankSaving}
+                            className={`w-full flex items-center justify-between px-3 py-2 rounded-md text-[11px] font-bold border ${String(u.manual_rank_id) === String(r.id) ? "text-white" : "bg-white text-gray-700 border-gray-200"}`}
+                            style={String(u.manual_rank_id) === String(r.id) ? { backgroundColor: r.color, borderColor: r.color } : undefined}>
+                            <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full" style={{ backgroundColor: r.color }} />{r.name}</span>
+                            {String(u.manual_rank_id) === String(r.id) && <Check size={12} />}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -460,30 +542,40 @@ const AdminUsersPage = ({
                     )}
                     {apiLoading === u.id ? (
                       <p className="text-center text-xs text-gray-400 py-2">جاري التحميل...</p>
-                    ) : !apiTokenInfo[u.id]?.exists ? (
-                      <p className="text-center text-[11px] text-gray-400 py-2">لا يملك هذا المستخدم مفتاح API بعد</p>
                     ) : (
                       <>
-                        <p className="text-[11px] font-bold text-teal-700">نسبة خصم API مخصصة لـ {u.name} (تُطبَّق بدل النسبة العامة بصفحة API)</p>
-                        <div className="flex gap-2">
-                          <input
-                            type="number" min={0} max={99} step={0.1}
-                            placeholder="اتركه فارغاً لاستخدام النسبة العامة"
-                            value={apiDiscountVal}
-                            onChange={e => setApiDiscountVal(e.target.value)}
-                            className="flex-1 p-2 bg-white rounded-md text-xs outline-none border border-teal-200 text-center font-bold"
-                          />
-                          <button disabled={apiSaving} onClick={() => saveApiDiscount(u.id)}
-                            className="bg-teal-600 text-white px-3 rounded-md text-xs font-bold active:scale-95 disabled:opacity-50">
-                            حفظ
-                          </button>
-                          <button onClick={() => setApiDiscountPanelId(null)} className="bg-gray-100 text-gray-600 px-2.5 rounded-md text-xs font-bold active:scale-95"><X size={12}/></button>
+                        <div className="flex items-center justify-between">
+                          <p className="text-[11px] font-black text-teal-700">قواعد خصم طلبات الـ API لـ {u.name}</p>
+                          <button onClick={() => setApiDiscountPanelId(null)} className="bg-gray-100 text-gray-600 p-1.5 rounded-md active:scale-95"><X size={12}/></button>
                         </div>
-                        {apiTokenInfo[u.id]?.custom_discount_percent != null && (
-                          <p className="text-[10px] text-teal-600 font-bold">النسبة الحالية المطبّقة: {apiTokenInfo[u.id]?.custom_discount_percent}%</p>
+                        {!apiTokenInfo[u.id]?.exists && (
+                          <p className="text-[10px] text-amber-600 bg-amber-50 rounded-md px-2 py-1.5">لا يملك هذا المستخدم مفتاح API بعد — القواعد تُحفظ وتُطبَّق فور إنشائه للمفتاح.</p>
                         )}
+                        <DiscountRulesEditor
+                          adminFetch={adminFetch}
+                          ownerType="api_user"
+                          ownerId={u.id}
+                          hint="تُطبَّق على أسعار وطلبات الـ API لهذا المستخدم فقط. إن انطبقت إحدى قواعده على المنتج تتفوّق على القواعد العامة بصفحة API، وإلا تُطبَّق القواعد العامة. عند التعارض تُطبَّق الأدق: منتج ← فرع فرعي ← قسم فرعي ← قسم رئيسي ← كل المنتجات (لا تُجمع النسب)."
+                          onSaved={() => setApiTokenInfo(prev => { const n = { ...prev }; delete n[u.id]; return n; })}
+                        />
                       </>
                     )}
+                  </div>
+                )}
+
+                {/* [USER-RULES] قواعد خصم المتجر الخاصة بالمستخدم (الموقع + البوت + الـ API) */}
+                {storeDiscountPanelId === u.id && (
+                  <div className="border-t border-amber-100 bg-amber-50/40 px-3 py-2.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <p className="text-[11px] font-black text-amber-700">قواعد خصم المتجر الخاصة بـ {u.name}</p>
+                      <button onClick={() => setStoreDiscountPanelId(null)} className="bg-gray-100 text-gray-600 p-1.5 rounded-md active:scale-95"><X size={12}/></button>
+                    </div>
+                    <DiscountRulesEditor
+                      adminFetch={adminFetch}
+                      ownerType="user"
+                      ownerId={u.id}
+                      hint="خصم خاص بهذا المستخدم على مشترياته من الموقع والبوت والـ API. إن كان لديه خصم آخر (VIP أو رتبة…) تُطبَّق النسبة الأعلى فقط ولا تُجمع. عند التعارض بين قواعده تُطبَّق الأدق: منتج ← فرع فرعي ← قسم فرعي ← قسم رئيسي ← كل المنتجات."
+                    />
                   </div>
                 )}
 

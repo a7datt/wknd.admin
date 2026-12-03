@@ -628,8 +628,7 @@ const AdminElementsPage = React.forwardRef<AdminElementsPageHandle, any>(({categ
   const openProductEditorFor = async (item: any) => {
     let freshItem = item;
     try {
-      const all = await ensureAllProducts(true);
-      const found = all.find((p: any) => String(p.id) === String(item.id));
+      const found = await fetchOneProduct(item.id);
       if (found) freshItem = found;
     } catch { /* استخدام النسخة المحلية عند فشل الجلب */ }
     let parsedImageUrls: string[] = [];
@@ -667,8 +666,7 @@ const AdminElementsPage = React.forwardRef<AdminElementsPageHandle, any>(({categ
 
   const loadProductsForCategoryDirect = async (catId: number, force = false) => {
     setStoreLoading(true);
-    const all = await ensureAllProducts(force);
-    const direct = all.filter((p: any) => String(p.category_id) === String(catId) && !p.subcategory_id);
+    const direct = await fetchScopedProducts({ category_id: catId, direct: 1 });
     setDirectCategoryProducts(direct);
     setStoreProducts(direct);
     setStoreLoading(false);
@@ -869,6 +867,28 @@ const AdminElementsPage = React.forwardRef<AdminElementsPageHandle, any>(({categ
     setStoreLoading(false);
   };
 
+  // [PERF] جلب منتجات نطاق واحد فقط من السيرفر (بدل كل المنتجات) — يجعل التنقل بين الأقسام فورياً تقريباً
+  const fetchScopedProducts = async (params: Record<string, string | number>): Promise<any[]> => {
+    try {
+      const qs = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)])).toString();
+      const res = await adminFetch(`/api/admin/products-all?${qs}`);
+      if (!res.ok) {
+        let msg = "فشل تحميل المنتجات";
+        try { const d = await res.json(); if (d?.error) msg = d.error; } catch {}
+        if (res.status === 401 || res.status === 403) msg = "انتهت صلاحية جلسة الأدمن، يرجى تسجيل الدخول من جديد";
+        showToast(msg, "error");
+        return [];
+      }
+      const data = await res.json();
+      return Array.isArray(data) ? data : [];
+    } catch {
+      showToast("خطأ في الاتصال أثناء تحميل المنتجات", "error");
+      return [];
+    }
+  };
+
+  const fetchOneProduct = async (id: any): Promise<any | null> => (await fetchScopedProducts({ id }))[0] || null;
+
   const ensureAllProducts = async (force = false): Promise<any[]> => {
     if (!force && allProducts.length > 0) return allProducts;
     try {
@@ -894,25 +914,19 @@ const AdminElementsPage = React.forwardRef<AdminElementsPageHandle, any>(({categ
 
   const loadProductsForSubcat = async (subcatId: number, force = false) => {
     setStoreLoading(true);
-    const all = await ensureAllProducts(force);
-    setStoreProducts(all.filter((p: any) => String(p.subcategory_id) === String(subcatId)));
+    setStoreProducts(await fetchScopedProducts({ subcategory_id: subcatId }));
     setStoreLoading(false);
   };
 
   const loadProductsForSubSub = async (subSubId: number, force = false) => {
     setStoreLoading(true);
-    const all = await ensureAllProducts(force);
-    setStoreProducts(all.filter((p: any) => String(p.sub_sub_category_id) === String(subSubId)));
+    setStoreProducts(await fetchScopedProducts({ sub_sub_category_id: subSubId }));
     setStoreLoading(false);
   };
 
   const loadProductsForSubcatView = async (subcatId: number, force = false) => {
     setStoreLoading(true);
-    const all = await ensureAllProducts(force);
-    const direct = all.filter((p: any) =>
-      String(p.subcategory_id) === String(subcatId) &&
-      (p.sub_sub_category_id === null || p.sub_sub_category_id === undefined || p.sub_sub_category_id === "")
-    );
+    const direct = await fetchScopedProducts({ subcategory_id: subcatId, direct: 1 });
     setStoreProducts(direct);
     setStoreLoading(false);
   };
@@ -924,12 +938,15 @@ const AdminElementsPage = React.forwardRef<AdminElementsPageHandle, any>(({categ
     setSelectedCategoryId(cat.id);
     // تحميل منتجات مرتبطة مباشرة بالقسم الرئيسي (بدون قسم فرعي) لعرضها بنفس نظام الترتيب وعدد الأعمدة
     // [FIX-3] force=true لضمان جلب أحدث ترتيب محفوظ فعلياً بدل الاعتماد على نسخة مخزّنة قديمة
+    // [PERF] الجلبان (المنتجات المباشرة + الأقسام الفرعية) يتمّان بالتوازي وبنطاق القسم فقط
     try {
-      const all = await ensureAllProducts(true);
-      const direct = all.filter((p: any) => String(p.category_id) === String(cat.id) && !p.subcategory_id);
+      const [direct] = await Promise.all([
+        fetchScopedProducts({ category_id: cat.id, direct: 1 }),
+        loadSubcats(cat.id),
+      ]);
       setDirectCategoryProducts(direct);
     } catch { setDirectCategoryProducts([]); }
-    await loadSubcats(cat.id);
+    setStoreLoading(false);
     setStoreView("subcategories");
     // storeLoading=false يحدث داخل loadSubcats
   };
@@ -946,15 +963,11 @@ const AdminElementsPage = React.forwardRef<AdminElementsPageHandle, any>(({categ
       // عن الواجهة رغم تطابق منطق الفرز، لأن مصدر البيانات نفسه كان قديماً. الآن نجبر إعادة
       // الجلب (force=true) في كل مرة يفتح الأدمن فيها هذا المستوى، لضمان مطابقة تامة دائماً
       // لآخر ترتيب محفوظ فعلياً في القاعدة.
-      const [subRes, all] = await Promise.all([
+      const [subRes, direct] = await Promise.all([
         fetch(`/api/subcategories/${subcat.id}/sub-sub-categories?admin=1`).then(r => r.json()).catch(() => []),
-        ensureAllProducts(true),
+        fetchScopedProducts({ subcategory_id: subcat.id, direct: 1 }),
       ]);
       const subList = Array.isArray(subRes) ? subRes : [];
-      const direct = all.filter((p: any) =>
-        String(p.subcategory_id) === String(subcat.id) &&
-        (p.sub_sub_category_id === null || p.sub_sub_category_id === undefined || p.sub_sub_category_id === "")
-      );
       setDirectSubcatProducts(direct);
 
       if (subList.length > 0) {
@@ -1390,8 +1403,7 @@ const AdminElementsPage = React.forwardRef<AdminElementsPageHandle, any>(({categ
                           // بدون تحديث الصفحة، ما يسبب ظهور خانات/بيانات قديمة لا تعكس آخر حفظ)
                           let freshItem = item;
                           try {
-                            const all = await ensureAllProducts(true);
-                            const found = all.find((p: any) => String(p.id) === String(item.id));
+                            const found = await fetchOneProduct(item.id);
                             if (found) freshItem = found;
                           } catch { /* استخدام النسخة المحلية عند فشل الجلب */ }
                           let parsedImageUrls: string[] = [];
@@ -2228,6 +2240,24 @@ const AdminElementsPage = React.forwardRef<AdminElementsPageHandle, any>(({categ
                 <div className="flex gap-2 items-stretch"><input type="text" placeholder="رقم المحفظة / العنوان" className="flex-1 min-w-0 p-3 bg-gray-50 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-100" value={editingItem.wallet_address||""} onChange={e => setEditingItem({...editingItem,wallet_address:e.target.value,qr_enabled:e.target.value.trim() ? editingItem.qr_enabled : false, qr_always_open:e.target.value.trim() ? editingItem.qr_always_open : false})}/><button type="button" disabled={!String(editingItem.wallet_address||"").trim()} onClick={() => setEditingItem({...editingItem,qr_enabled:!editingItem.qr_enabled, qr_always_open: editingItem.qr_enabled ? false : editingItem.qr_always_open})} title={!String(editingItem.wallet_address||"").trim() ? "اكتب عنوان المحفظة أولاً" : ""} className={`shrink-0 px-3 rounded-xl text-xs font-bold whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${editingItem.qr_enabled && String(editingItem.wallet_address||"").trim() ? "bg-green-500 text-white" : "bg-white text-gray-600 border border-gray-200"}`}>{editingItem.qr_enabled && String(editingItem.wallet_address||"").trim() ? "تعطيل QR" : "تفعيل QR"}</button>
                 {/* [INVOICE-RESTYLE] قفل QR مفتوحاً دائماً — يظهر الرمز مباشرة للمستخدم بلا حاجة للضغط على زر "اظهار الـQR". لا معنى له إلا بعد تفعيل QR أصلاً. */}
                 <button type="button" disabled={!editingItem.qr_enabled || !String(editingItem.wallet_address||"").trim()} onClick={() => setEditingItem({...editingItem,qr_always_open:!editingItem.qr_always_open})} title={!editingItem.qr_enabled ? "فعّل QR أولاً" : editingItem.qr_always_open ? "عطّل القفل ليعود QR خلف زر الإظهار" : "اجعل QR مفتوحاً دائماً بلا ضغط زر"} className={`shrink-0 px-3 rounded-xl text-xs font-bold whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 ${editingItem.qr_always_open && editingItem.qr_enabled ? "bg-amber-500 text-white" : "bg-white text-gray-600 border border-gray-200"}`}>{editingItem.qr_always_open ? "🔒" : "🔓"} قفل مفتوح</button></div>
+                {/* [PHASE-1] اختيار مصدر QR: توليد تلقائي من العنوان أو صورة QR جاهزة */}
+                {editingItem.qr_enabled && String(editingItem.wallet_address||"").trim() && (
+                  <div className="space-y-2 bg-gray-50 rounded-xl p-3">
+                    <p className="text-xs font-bold text-gray-600">مصدر رمز الـ QR</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {[{val:"auto",label:"توليد تلقائي من العنوان"},{val:"image",label:"رفع صورة QR جاهزة"}].map(opt => (
+                        <button key={opt.val} type="button" onClick={() => setEditingItem({...editingItem,qr_mode:opt.val})} className={`p-2.5 rounded-lg border text-[11px] font-bold transition-colors ${(editingItem.qr_mode||"auto")===opt.val ? "bg-green-500 text-white border-green-500" : "bg-white text-gray-600 border-gray-200"}`}>{opt.label}</button>
+                      ))}
+                    </div>
+                    {editingItem.qr_mode==="image" && <AdminImageUpload label="صورة QR" currentUrl={editingItem.qr_image_url||""} onUpload={url => setEditingItem({...editingItem,qr_image_url:url})}/>}
+                    {editingItem.qr_mode==="image" && !editingItem.qr_image_url && <p className="text-[11px] text-amber-600">ارفع صورة الـ QR، وإلا سيُستخدم التوليد التلقائي.</p>}
+                  </div>
+                )}
+                {/* [PHASE-3] يتطلب توثيق الهوية */}
+                <label className="flex items-center justify-between gap-3 bg-gray-50 rounded-lg p-3 cursor-pointer">
+                  <span className="text-xs font-bold text-gray-700">يتطلب توثيق الهوية</span>
+                  <input type="checkbox" className="w-5 h-5 accent-[var(--brand)]" checked={!!editingItem.requires_identity} onChange={e => setEditingItem({...editingItem,requires_identity:e.target.checked})} />
+                </label>
                 <textarea placeholder="وصف طريقة الدفع (اختياري)" className="w-full p-3 bg-gray-50 rounded-xl text-sm outline-none h-16 resize-none focus:ring-2 focus:ring-blue-100" value={editingItem.description||""} onChange={e => setEditingItem({...editingItem,description:e.target.value})}/>
                 {(editingItem.method_type==="syriatel"||editingItem.method_type==="shamcash"||editingItem.method_type==="binance"||editingItem.method_type==="crypto_usdt_trc20"||editingItem.method_type==="crypto_usdt_bep20") && <input type="text" placeholder={editingItem.method_type==="syriatel"?"رقم GSM أو كود الكاش (8 أرقام)":editingItem.method_type==="binance"?"Binance ID الخاص بحساب المتجر (المستلم)":editingItem.method_type==="crypto_usdt_trc20"?"عنوان محفظة Tron (TRC20)":editingItem.method_type==="crypto_usdt_bep20"?"عنوان محفظة BSC (BEP20 — 0x...)":"عنوان المحفظة (32 hex) أو رقم الحساب"} className="w-full p-3 bg-gray-50 rounded-xl text-sm outline-none font-mono focus:ring-2 focus:ring-blue-100" value={editingItem.api_account||""} onChange={e => setEditingItem({...editingItem,api_account:e.target.value})}/>}
                 {(editingItem.method_type==="manual"||editingItem.method_type==="syriatel"||editingItem.method_type==="shamcash"||editingItem.method_type==="binance"||editingItem.method_type==="crypto_usdt_trc20"||editingItem.method_type==="crypto_usdt_bep20") && (

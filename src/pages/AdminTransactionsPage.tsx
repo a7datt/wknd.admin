@@ -1,3 +1,4 @@
+import VerifiedBadge from "../components/VerifiedBadge";
 import React from "react";
 import OptimizedImage from "../components/OptimizedImage";
 import { Search, ChevronDown, User, Wallet, CheckCircle, XCircle, AlertTriangle, Clock, DollarSign, X, CalendarDays, History, Share2, Image as ImageIcon, FileText, Table, Receipt, Zap } from "lucide-react";
@@ -117,7 +118,7 @@ const ShamCashInvoiceRow: React.FC<{
     <div className="p-3">
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <p className="text-xs font-bold text-gray-700 truncate">{inv.user_name} <span className="text-gray-400 font-normal">#{inv.user_db_id}</span></p>
+          <p className="text-xs font-bold text-gray-700 truncate">{inv.user_name}{inv.user_identity_verified && <VerifiedBadge />} <span className="text-gray-400 font-normal">#{inv.user_db_id}</span></p>
           <p className="text-[10px] text-gray-400 truncate flex items-center gap-1 flex-wrap">
             {isAuto ? <span className="inline-flex items-center gap-0.5 text-cyan-600 font-bold"><Zap size={10} />كود تحقق تلقائي</span> : <span>فاتورة {inv.invoice_number}</span>}
             <span className="text-gray-300">·</span> {inv.payment_method_name}
@@ -130,7 +131,7 @@ const ShamCashInvoiceRow: React.FC<{
           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${badge.cls}`}>{badge.label}</span>
         </div>
       </div>
-      {inv.status === "pending" && (
+      {(inv.status === "pending" || inv.status === "expired") && !isAuto && (
         <div className="mt-2 flex items-center gap-2">
           <input
             type="text"
@@ -151,7 +152,7 @@ const ShamCashInvoiceRow: React.FC<{
             onClick={onReject}
             className="shrink-0 bg-red-100 text-red-600 px-3 py-1.5 rounded-md text-[11px] font-bold flex items-center gap-1 active:scale-95 disabled:opacity-50"
           >
-            <XCircle size={12} />رفض
+            <XCircle size={12} />إلغاء
           </button>
         </div>
       )}
@@ -214,14 +215,15 @@ const InvoicesAndAutoChargePanel = ({
   };
 
   const onReject = async (id: number) => {
+    if (!window.confirm("إلغاء هذه الفاتورة؟ لن يُضاف أي رصيد للمستخدم.")) return;
     setBusyId(id);
     const result = await handleRejectShamcashInvoice(id);
     setBusyId(null);
     if (result.ok) {
-      showToast("تم رفض الفاتورة", "success");
+      showToast("تم إلغاء الفاتورة", "success");
       load();
     } else {
-      showToast(result.error || "تعذّر رفض الفاتورة", "error");
+      showToast(result.error || "تعذّر إلغاء الفاتورة", "error");
     }
   };
 
@@ -504,7 +506,7 @@ const AdminTransactionsPage = ({adminTransactions, transSearch, setTransSearch, 
                 : <User size={18} className="text-gray-400"/>}
             </div>
             <div className="min-w-0 flex-1">
-              <p className="font-bold text-sm text-gray-800 truncate">{t.user_name || "—"}</p>
+              <p className="font-bold text-sm text-gray-800 truncate">{t.user_name || "—"}{t.user_identity_verified && <VerifiedBadge />}</p>
               <p className="text-[10px] text-gray-400 truncate">{t.user_email || "—"}</p>
               <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                 <span className="text-[10px] text-gray-400">#{t.user_db_id || t.user_id}</span>
@@ -696,7 +698,7 @@ const AdminTransactionsPage = ({adminTransactions, transSearch, setTransSearch, 
             {list.filter(t => t.status === 'approved').map(t => (
               <div key={t.id} className="flex items-center justify-between bg-gray-50 border border-gray-100 rounded-lg px-3 py-2.5">
                 <div className="min-w-0">
-                  <p className="text-xs font-bold text-gray-700 truncate">{t.user_name || "—"}</p>
+                  <p className="text-xs font-bold text-gray-700 truncate">{t.user_name || "—"}{t.user_identity_verified && <VerifiedBadge />}</p>
                   <p className="text-[10px] text-gray-400">TX{t.id}{t.tx_number ? ` · ${t.tx_number}` : ""} · {new Date(t.created_at).toLocaleDateString("ar-EG")}</p>
                 </div>
                 <p className="text-sm font-black text-green-600 shrink-0">{Number(t.amount || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} $</p>

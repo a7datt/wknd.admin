@@ -51,6 +51,8 @@ import {
   Globe,
   Eye,
   ImageOff,
+  Award,
+  Percent,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -61,6 +63,7 @@ import OptimizedImage from "../components/OptimizedImage";
 import { showDialog, showConfirm, showPromptDialog } from "../components/CustomDialogContainer";
 import AdminUserCard from "../components/AdminUserCard";
 import AdminImageUpload from "../components/AdminImageUpload";
+import DiscountRulesEditor from "../components/DiscountRulesEditor";
 import NameVerificationFields, { NameVerificationValue } from "../components/NameVerificationFields";
 import MoreDetailsSection from "../components/MoreDetailsSection";
 import FieldKeyboardTypePicker, { FieldKeyboardType } from "../components/FieldKeyboardTypePicker";
@@ -70,6 +73,12 @@ import CustomSelect from "../components/CustomSelect";
 import { ensureDefaultFields, ensurePaymentMethodDefaultFields, PaymentFieldDef } from "../utils/defaultFields";
 import CurrenciesAdminPage from "./CurrenciesAdminPage";
 import AdminHomePage from "./AdminHomePage";
+import AdminRanksPage from "./AdminRanksPage";
+import AdminBulkMarginPage from "./AdminBulkMarginPage";
+import AdminIdentityPage from "./AdminIdentityPage";
+import AdminAutoBansPage from "./AdminAutoBansPage";
+import AdminAgentsPage from "./AdminAgentsPage";
+import { Briefcase } from "lucide-react";
 import AdminStatsPage from "./AdminStatsPage";
 import SessionsActivityAdminPage from "./SessionsActivityAdminPage";
 import DevManagementPage from "./DevManagementPage";
@@ -800,6 +809,7 @@ const AdminAhminixTab = ({ categories, subcategories, subSubCategories, fetchCat
                     options={[
                       { value: "standard", label: "قياسي (client/api — Ahminix/fastcard-style)" },
                       { value: "megaapi", label: "Fast API (مثل mega-game.net)" },
+                      { value: "canboso", label: "Canboso Buyer (telegram-buyer v2)" },
                     ]}
                     buttonClassName="py-3"
                   />
@@ -808,7 +818,7 @@ const AdminAhminixTab = ({ categories, subcategories, subSubCategories, fetchCat
                 <div>
                   <label className="text-xs font-bold text-gray-600 mb-1.5 block">رابط API Base URL <span className="text-red-400">*</span></label>
                   <input type="url"
-                    placeholder={providerFormData.provider_type === "megaapi" ? "https://example.com/api/fastapi" : "https://example.com/client/api"}
+                    placeholder={providerFormData.provider_type === "megaapi" ? "https://example.com/api/fastapi" : providerFormData.provider_type === "canboso" ? "https://canboso.com" : "https://example.com/client/api"}
                     value={providerFormData.base_url}
                     onChange={e => setProviderFormData(p => ({ ...p, base_url: e.target.value }))}
                     className="w-full bg-gray-50 border border-gray-200 rounded-lg px-4 py-3 text-sm outline-none focus:border-[var(--brand)] transition-colors font-mono text-xs" dir="ltr"/>
@@ -2318,7 +2328,7 @@ export default function AdminPage({
       } catch {}
     };
     const [customFields, setCustomFields] = useState<Array<{id: string; key?: string; label: string; required: boolean; isDefault?: boolean}>>([]);
-    const [newPaymentMethod, setNewPaymentMethod] = useState({ name: "", image_url: "", wallet_address: "", qr_enabled: false, min_amount: "", instructions: "", description: "", method_type: "manual", api_account: "", payment_currency: "USD", currency_id: "" as string | number, bonus_type: "" as "" | "commission" | "bonus", bonus_percent: "" });
+    const [newPaymentMethod, setNewPaymentMethod] = useState({ name: "", image_url: "", wallet_address: "", qr_enabled: false, qr_mode: "auto", qr_image_url: "", requires_identity: false, min_amount: "", instructions: "", description: "", method_type: "manual", api_account: "", payment_currency: "USD", currency_id: "" as string | number, bonus_type: "" as "" | "commission" | "bonus", bonus_percent: "" });
     const [availableCurrencies, setAvailableCurrencies] = useState<Array<{ id: number; name: string; symbol: string; exchange_rate: number; is_default?: boolean }>>([]);
     // سيرياتيل كاش يقبل فقط عملة الليرة السورية (ل.س / SYP) لأن الـ API يرد بها حصراً
     const isSypCurrency = (c: { name?: string; symbol?: string }) => {
@@ -2864,7 +2874,11 @@ export default function AdminPage({
     };
 
     const handleRejectShamcashInvoice = async (id: number): Promise<{ ok: boolean; error?: string }> => {
-      const res = await adminFetch(`/api/admin/shamcash-invoices/${id}/reject`, { method: "POST" });
+      const res = await adminFetch(`/api/admin/shamcash-invoices/${id}/reject`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "cancel" })
+      });
       const data = await res.json().catch(() => ({} as any));
       fetchAdminTransactions();
       return { ok: res.ok, error: data?.error };
@@ -3051,7 +3065,7 @@ export default function AdminPage({
         body: JSON.stringify(payload)
       });
       if (res.ok) {
-        setNewPaymentMethod({ name: "", image_url: "", wallet_address: "", qr_enabled: false, min_amount: "", instructions: "", description: "", method_type: "manual", api_account: "", payment_currency: "USD", currency_id: "", bonus_type: "", bonus_percent: "" });
+        setNewPaymentMethod({ name: "", image_url: "", wallet_address: "", qr_enabled: false, qr_mode: "auto", qr_image_url: "", requires_identity: false, min_amount: "", instructions: "", description: "", method_type: "manual", api_account: "", payment_currency: "USD", currency_id: "", bonus_type: "", bonus_percent: "" });
         setPaymentMethodFields(ensurePaymentMethodDefaultFields([]));
         fetchPaymentMethods();
         showToast("تمت إضافة طريقة الدفع", 'info');
@@ -3226,6 +3240,7 @@ export default function AdminPage({
                 : adminTab === "dev_management" ? "صفحة المطور"
                 : adminTab === "sub_admins" ? "المسؤولون الثانويون"
                 : adminTab === "more" ? "المزيد"
+                : adminTab === "agents" ? "الوكلاء"
                 : "لوحة التحكم"}
             </h1>
             <div className="flex items-center gap-2">
@@ -3343,6 +3358,11 @@ export default function AdminPage({
                         { label: "شحن الرصيد", icon: <Wallet size={17}/>, action: () => { setActiveSubMenu("add_balance"); } },
                         { label: "طرق الدفع التلقائية", icon: <Wallet size={17}/>, action: () => { setAdminTab("payment_gateways"); } },
                         { label: "انشاء قسيمة", icon: <Ticket size={17}/>, action: () => { setActiveSubMenu("add_voucher"); } },
+                        { label: "تحديد الرتب", icon: <Award size={17}/>, action: () => { setAdminTab("ranks"); } },
+                        { label: "تعديل نسبة الربح", icon: <Percent size={17}/>, action: () => { setAdminTab("bulk_margin"); } },
+                        { label: "توثيقات الهوية", icon: <ShieldCheck size={17}/>, action: () => { setAdminTab("identity"); } },
+                        { label: "رفع الحظر التلقائي", icon: <ShieldCheck size={17}/>, action: () => { setAdminTab("auto_bans"); } },
+                        { label: "الوكلاء", icon: <Briefcase size={17}/>, action: () => { setAdminTab("agents"); } },
                       ].map((item, i) => (
                         <button
                           key={i}
@@ -3488,6 +3508,11 @@ export default function AdminPage({
           {adminTab === "payment_gateways" && <PaymentGatewaysAdminPage adminFetch={adminFetch} onBack={() => setAdminTab("admin_home")} />}
 
           {adminTab === "currencies" && <CurrenciesAdminPage adminFetch={adminFetch} onBack={() => setAdminTab("admin_home")} />}
+          {adminTab === "ranks" && <AdminRanksPage adminFetch={adminFetch} onBack={() => setAdminTab("admin_home")} />}
+          {adminTab === "identity" && <AdminIdentityPage adminFetch={adminFetch} onBack={() => setAdminTab("admin_home")} />}
+          {adminTab === "auto_bans" && <AdminAutoBansPage adminFetch={adminFetch} onBack={() => setAdminTab("admin_home")} />}
+          {adminTab === "agents" && <AdminAgentsPage adminFetch={adminFetch} onBack={() => setAdminTab("more")} />}
+          {adminTab === "bulk_margin" && <AdminBulkMarginPage adminFetch={adminFetch} onBack={() => setAdminTab("admin_home")} />}
 
           {/* ===== AHMINIX ===== */}
           {adminTab === "ahminix" && (
@@ -3753,8 +3778,13 @@ export default function AdminPage({
                   { key:"add_balance", label:"إضافة رصيد", icon:<Wallet size={18}/>, color:"text-green-600 bg-green-50" },
                   { key:"add_voucher", label:"قسيمة تخفيض", icon:<Ticket size={18}/>, color:"text-purple-600 bg-purple-50" },
                   { key:"payment_gateways", label:"طرق الدفع الآلية", icon:<Wallet size={18}/>, color:"text-indigo-600 bg-indigo-50" },
+                  { key:"ranks", label:"تحديد الرتب", icon:<Award size={18}/>, color:"text-rose-600 bg-rose-50" },
+                  { key:"bulk_margin", label:"تعديل نسبة الربح", icon:<Percent size={18}/>, color:"text-teal-600 bg-teal-50" },
+                  { key:"identity", label:"توثيقات الهوية", icon:<ShieldCheck size={18}/>, color:"text-sky-600 bg-sky-50" },
+                  { key:"auto_bans", label:"رفع الحظر التلقائي", icon:<ShieldCheck size={18}/>, color:"text-emerald-600 bg-emerald-50" },
+                  { key:"agents", label:"الوكلاء", icon:<Briefcase size={18}/>, color:"text-amber-600 bg-amber-50" },
                 ].map(item => (
-                  <button key={item.key} onClick={() => { if(item.key==="payment_gateways"){setAdminTab("payment_gateways");setActiveSubMenu(null);}else if(item.key==="add_paymentMethod"){setAdminTab("add_paymentMethod");setActiveSubMenu("add_paymentMethod");}else setActiveSubMenu(item.key); }}
+                  <button key={item.key} onClick={() => { if(item.key==="payment_gateways"){setAdminTab("payment_gateways");setActiveSubMenu(null);}else if(item.key==="ranks"||item.key==="bulk_margin"||item.key==="identity"||item.key==="agents"||item.key==="auto_bans"){setAdminTab(item.key);setActiveSubMenu(null);}else if(item.key==="add_paymentMethod"){setAdminTab("add_paymentMethod");setActiveSubMenu("add_paymentMethod");}else setActiveSubMenu(item.key); }}
                     className="flex flex-col items-center gap-1.5 p-2 rounded-lg hover:bg-gray-50 active:scale-95 transition-all">
                     <div className={`w-11 h-11 rounded-lg flex items-center justify-center ${item.color}`}>{item.icon}</div>
                     <span className="text-[9px] font-bold text-gray-600 text-center leading-tight">{item.label}</span>
@@ -4060,6 +4090,24 @@ export default function AdminPage({
                     <AdminImageUpload label="صورة الطريقة" currentUrl={newPaymentMethod.image_url} onUpload={url => setNewPaymentMethod({...newPaymentMethod,image_url:url})}/>
                     <select className="w-full p-3 bg-gray-50 rounded-lg text-sm outline-none" value={newPaymentMethod.method_type} onChange={e => setNewPaymentMethod({...newPaymentMethod,method_type:e.target.value,api_account:"",payment_currency:"USD",currency_id:""})}><option value="manual">يدوي (إيصال)</option><option value="syriatel">سيريتل كاش تلقائي</option><option value="shamcash">شام كاش تلقائي</option><option value="binance">Binance Pay تلقائي</option><option value="crypto_usdt_trc20">عملات رقمية USDT (TRC20)</option><option value="crypto_usdt_bep20">عملات رقمية USDT (BEP20)</option></select>
                     <div className="flex gap-2 items-stretch"><input type="text" placeholder="رقم المحفظة / العنوان" className="flex-1 min-w-0 p-3 bg-gray-50 rounded-lg text-sm outline-none" value={newPaymentMethod.wallet_address} onChange={e => setNewPaymentMethod({...newPaymentMethod,wallet_address:e.target.value,qr_enabled:e.target.value.trim() ? newPaymentMethod.qr_enabled : false})}/><button type="button" disabled={!String(newPaymentMethod.wallet_address||"").trim()} onClick={() => setNewPaymentMethod({...newPaymentMethod,qr_enabled:!newPaymentMethod.qr_enabled})} title={!String(newPaymentMethod.wallet_address||"").trim() ? "اكتب عنوان المحفظة أولاً" : ""} className={`shrink-0 px-3 rounded-lg text-xs font-bold whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${newPaymentMethod.qr_enabled && String(newPaymentMethod.wallet_address||"").trim() ? "bg-green-500 text-white" : "bg-white text-gray-600 border border-gray-200"}`}>{newPaymentMethod.qr_enabled && String(newPaymentMethod.wallet_address||"").trim() ? "تعطيل QR" : "تفعيل QR"}</button></div>
+                    {/* [PHASE-1] اختيار مصدر QR: توليد تلقائي من العنوان أو صورة QR جاهزة */}
+                    {newPaymentMethod.qr_enabled && String(newPaymentMethod.wallet_address||"").trim() && (
+                      <div className="space-y-2 bg-gray-50 rounded-xl p-3">
+                        <p className="text-xs font-bold text-gray-600">مصدر رمز الـ QR</p>
+                        <div className="grid grid-cols-2 gap-2">
+                          {[{val:"auto",label:"توليد تلقائي من العنوان"},{val:"image",label:"رفع صورة QR جاهزة"}].map(opt => (
+                            <button key={opt.val} type="button" onClick={() => setNewPaymentMethod({...newPaymentMethod,qr_mode:opt.val})} className={`p-2.5 rounded-lg border text-[11px] font-bold transition-colors ${(newPaymentMethod.qr_mode||"auto")===opt.val ? "bg-green-500 text-white border-green-500" : "bg-white text-gray-600 border-gray-200"}`}>{opt.label}</button>
+                          ))}
+                        </div>
+                        {newPaymentMethod.qr_mode==="image" && <AdminImageUpload label="صورة QR" currentUrl={newPaymentMethod.qr_image_url||""} onUpload={url => setNewPaymentMethod({...newPaymentMethod,qr_image_url:url})}/>}
+                        {newPaymentMethod.qr_mode==="image" && !newPaymentMethod.qr_image_url && <p className="text-[11px] text-amber-600">ارفع صورة الـ QR، وإلا سيُستخدم التوليد التلقائي.</p>}
+                      </div>
+                    )}
+                    {/* [PHASE-3] يتطلب توثيق الهوية */}
+                    <label className="flex items-center justify-between gap-3 bg-gray-50 rounded-lg p-3 cursor-pointer">
+                      <span className="text-xs font-bold text-gray-700">يتطلب توثيق الهوية</span>
+                      <input type="checkbox" className="w-5 h-5 accent-[var(--brand)]" checked={!!newPaymentMethod.requires_identity} onChange={e => setNewPaymentMethod({...newPaymentMethod,requires_identity:e.target.checked})} />
+                    </label>
                     <textarea placeholder="وصف طريقة الدفع (اختياري - يظهر للمستخدم)" className="w-full p-3 bg-gray-50 rounded-lg text-sm outline-none h-16 resize-none" value={newPaymentMethod.description} onChange={e => setNewPaymentMethod({...newPaymentMethod,description:e.target.value})}/>
                     {(newPaymentMethod.method_type==="syriatel"||newPaymentMethod.method_type==="shamcash"||newPaymentMethod.method_type==="binance"||newPaymentMethod.method_type==="crypto_usdt_trc20"||newPaymentMethod.method_type==="crypto_usdt_bep20") && <input type="text" placeholder={newPaymentMethod.method_type==="syriatel"?"رقم GSM أو كود الكاش (8 أرقام)":newPaymentMethod.method_type==="binance"?"Binance ID الخاص بحساب المتجر (المستلم)":(newPaymentMethod.method_type==="crypto_usdt_trc20"||newPaymentMethod.method_type==="crypto_usdt_bep20")?"عنوان محفظة USDT (TRC20/BEP20)":"عنوان المحفظة (32 hex) أو رقم الحساب"} className="w-full p-3 bg-gray-50 rounded-lg text-sm outline-none font-mono" value={newPaymentMethod.api_account} onChange={e => setNewPaymentMethod({...newPaymentMethod,api_account:e.target.value})}/>}
                     {(newPaymentMethod.method_type==="manual"||newPaymentMethod.method_type==="syriatel"||newPaymentMethod.method_type==="shamcash"||newPaymentMethod.method_type==="binance"||newPaymentMethod.method_type==="crypto_usdt_trc20"||newPaymentMethod.method_type==="crypto_usdt_bep20") && (
@@ -5163,19 +5211,16 @@ export default function AdminPage({
                   <button onClick={() => setActiveSubMenu(null)} className="text-gray-400"><X size={22}/></button>
                 </div>
                 <div className="bg-teal-50 rounded-lg p-4 space-y-3">
-                  <h4 className="font-bold text-sm text-teal-700 flex items-center gap-2"><Crown size={14}/>نسبة خصم VIP</h4>
-                  <p className="text-xs text-gray-500">نسبة الخصم التي تُطبَّق تلقائياً على كل طلبات عملاء VIP</p>
-                  <div className="flex gap-2 items-center">
-                    <input type="number" min="0" max="100" step="0.5" value={vipDiscountVal} onChange={e => setVipDiscountVal(e.target.value)} className="flex-1 p-3 bg-white rounded-lg text-sm outline-none border border-teal-100 text-center font-bold" placeholder="مثال: 5" />
-                    <span className="text-gray-500 font-bold text-lg">%</span>
-                    <button disabled={savingDiscount} onClick={async () => { setSavingDiscount(true); await handleUpdateSetting('vip_discount', vipDiscountVal); setSavingDiscount(false); }} className="bg-teal-600 text-white px-5 py-3 rounded-lg text-sm font-bold disabled:opacity-50">
-                      {savingDiscount ? "..." : "حفظ"}
-                    </button>
-                  </div>
+                  <h4 className="font-bold text-sm text-teal-700 flex items-center gap-2"><Crown size={14}/>قواعد خصم VIP</h4>
+                  <DiscountRulesEditor
+                    adminFetch={adminFetch}
+                    ownerType="vip"
+                    hint="قواعد تُطبَّق تلقائياً على طلبات عملاء VIP: نسبة مستقلة لكل قسم أو قسم فرعي أو فرع فرعي أو منتج، أو نسبة واحدة لكل المنتجات."
+                  />
                 </div>
                 <div className="bg-blue-50 rounded-lg p-4 space-y-3">
                   <h4 className="font-bold text-sm text-blue-700 flex items-center gap-2"><Star size={14}/>نسبة عمولة الإحالة</h4>
-                  <p className="text-xs text-gray-500">النسبة المئوية التي يحصل عليها المستخدم من كل شحنة يجريها من أحاله</p>
+                  <p className="text-xs text-gray-500">النسبة المئوية التي يحصل عليها المُحيل من صافي ربح المتجر في كل عملية شراء يقوم بها من أحاله (وليس من الشحن)</p>
                   <div className="flex gap-2 items-center">
                     <input type="number" min="0" max="100" step="0.5" value={referralCommissionVal} onChange={e => setReferralCommissionVal(e.target.value)} className="flex-1 p-3 bg-white rounded-lg text-sm outline-none border border-blue-100 text-center font-bold" placeholder="مثال: 10" />
                     <span className="text-gray-500 font-bold text-lg">%</span>

@@ -51,13 +51,51 @@ const DEFAULT_SETTINGS = {
   loading_spinner_type: "pixel",
   item_card_style: "card",
   search_enabled: true,
+  marquee_enabled: false,
+  marquee_text: "",
   font_scale: 100,
   font_size_cat: null,
   font_size_sub: null,
   font_size_subsub: null,
   font_size_prod: null,
   font_size_pay: null,
+  element_colors: {},
+  category_search_enabled: true,
+  floating_support_enabled: true,
+  floating_social_enabled: true,
+  social_links: [] as { kind: string; url: string; label: string }[],
+  bottom_nav_style: "classic",
+  header_style: "classic",
+  ui_style: "classic",
+  store_name: "",
 };
+
+const SOCIAL_KINDS: { kind: string; label: string }[] = [
+  { kind: "facebook", label: "فيسبوك" }, { kind: "instagram", label: "إنستغرام" }, { kind: "telegram", label: "تيليجرام" },
+  { kind: "x", label: "إكس (تويتر)" }, { kind: "tiktok", label: "تيك توك" }, { kind: "youtube", label: "يوتيوب" },
+  { kind: "snapchat", label: "سناب شات" }, { kind: "website", label: "موقع إلكتروني" }, { kind: "other", label: "أخرى" },
+];
+
+const ToggleRow = ({ value, onPick }: { value: boolean; onPick: (v: boolean) => void }) => (
+  <div className="grid grid-cols-2 gap-2">
+    {[{ val: true, label: "مُفعَّل" }, { val: false, label: "مُعطَّل" }].map(opt => (
+      <button key={String(opt.val)} onClick={() => onPick(opt.val)}
+        className={`p-3 rounded-lg border text-[11px] font-bold transition-colors ${value === opt.val ? "bg-blue-50 border-[var(--brand)] text-[var(--brand)]" : "bg-gray-50 border-gray-100 text-gray-500"}`}>{opt.label}</button>
+    ))}
+  </div>
+);
+
+// عناصر المتجر القابلة لتخصيص اللون (المفتاح يقابل data-clr-* في المتجر)
+const ELEMENT_COLOR_FIELDS: { key: string; label: string; hint: string }[] = [
+  { key: "cat-name", label: "اسم القسم الرئيسي", hint: "أسماء الأقسام في الصفحة الرئيسية" },
+  { key: "sub-name", label: "اسم القسم الفرعي", hint: "أسماء الأقسام الفرعية" },
+  { key: "subsub-name", label: "اسم الفرع الفرعي", hint: "أسماء الأقسام الفرعية الثانوية" },
+  { key: "prod-name", label: "اسم المنتج", hint: "أسماء المنتجات في كل القوائم" },
+  { key: "prod-price", label: "سعر المنتج", hint: "السعر المعروض على بطاقات المنتجات والبحث" },
+  { key: "pay-name", label: "اسم طريقة الدفع", hint: "أسماء طرق الشحن في صفحة المحفظة" },
+  { key: "balance", label: "الرصيد أعلى الصفحة", hint: "رصيد المستخدم في الشريط العلوي" },
+  { key: "title", label: "عناوين الصفحات", hint: "عنوان كل صفحة (دفعاتي، طلباتي، المحفظة...)" },
+];
 
 const spinnerPreviewStyles = `
   @keyframes adminPixMorph {
@@ -326,6 +364,21 @@ const AdminAppearancePage = ({ adminFetch }: { adminFetch: any }) => {
           <RefreshCcw size={15} />
         </button>
       </div>
+
+      {/* ===== الأسلوب العام للمتجر ===== */}
+      <SectionCard defaultOpen icon={<Palette size={16} className="text-brand" />} title="الأسلوب العام للمتجر">
+        <div className="space-y-2">
+          <p className="text-xs font-bold text-gray-600">
+            الأسلوب القديم: المتجر كما هو حالياً. الأسلوب الجديد: تصميم مختلف للمتجر كاملاً (الهيدر، البحث، الحقول، القائمة الجانبية، صفحات الشحن والدفعات...) مع بقاء الأزرار السفلية حسب اختيارك أدناه. كل خيارات التخصيص الأخرى (الألوان، الأعمدة، البطاقات...) تعمل مع الأسلوبين.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            {[{ val: "modern", label: "الأسلوب العام الجديد" }, { val: "classic", label: "الأسلوب العام القديم" }].map(opt => (
+              <button key={opt.val} onClick={() => { update("ui_style", opt.val); saveSettings({ ui_style: opt.val }); }}
+                className={`p-3 rounded-lg border text-[11px] font-bold transition-colors ${settings.ui_style === opt.val ? "bg-blue-50 border-[var(--brand)] text-[var(--brand)]" : "bg-gray-50 border-gray-100 text-gray-500"}`}>{opt.label}</button>
+            ))}
+          </div>
+        </div>
+      </SectionCard>
 
       {/* ===== A. الهوية البصرية ===== */}
       <SectionCard icon={<ImageIcon size={16} className="text-pink-500" />} title="الهوية البصرية">
@@ -673,6 +726,123 @@ const AdminAppearancePage = ({ adminFetch }: { adminFetch: any }) => {
         </div>
       </SectionCard>
 
+      {/* ===== بحث داخل الأقسام ===== */}
+      <SectionCard icon={<Search size={16} className="text-teal-500" />} title="البحث داخل الأقسام">
+        <div className="space-y-2">
+          <p className="text-xs font-bold text-gray-600">
+            شريط بحث أعلى كل قسم يبحث في كامل محتواه (الأقسام الفرعية والفروع الفرعية والمنتجات). عند التعطيل يختفي من كل الأقسام.
+          </p>
+          <ToggleRow value={settings.category_search_enabled !== false} onPick={v => { update("category_search_enabled", v); saveSettings({ category_search_enabled: v }); }} />
+        </div>
+      </SectionCard>
+
+      {/* ===== أزرار التواصل الجانبية ===== */}
+      <SectionCard icon={<Monitor size={16} className="text-sky-500" />} title="أزرار التواصل الجانبية">
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <p className="text-xs font-bold text-gray-600">زر الدعم الفني (يفتح صفحة الدعم)</p>
+            <ToggleRow value={settings.floating_support_enabled !== false} onPick={v => { update("floating_support_enabled", v); saveSettings({ floating_support_enabled: v }); }} />
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold text-gray-600">زر مواقع التواصل (النقاط الثلاث: واتساب + الروابط أدناه)</p>
+            <ToggleRow value={settings.floating_social_enabled !== false} onPick={v => { update("floating_social_enabled", v); saveSettings({ floating_social_enabled: v }); }} />
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-bold text-gray-600">روابط مواقع التواصل (واتساب يؤخذ من إعدادات الدعم)</p>
+            {(settings.social_links || []).map((l: any, i: number) => (
+              <div key={i} className="flex gap-1.5 items-center">
+                <select value={l.kind} onChange={e => update("social_links", settings.social_links.map((x: any, j: number) => j === i ? { ...x, kind: e.target.value } : x))}
+                  className="bg-gray-50 border border-gray-100 rounded-lg px-2 py-2 text-[11px] font-bold">
+                  {SOCIAL_KINDS.map(k => <option key={k.kind} value={k.kind}>{k.label}</option>)}
+                </select>
+                <input dir="ltr" value={l.url} placeholder="https://..." onChange={e => update("social_links", settings.social_links.map((x: any, j: number) => j === i ? { ...x, url: e.target.value } : x))}
+                  className="flex-1 min-w-0 bg-gray-50 border border-gray-100 rounded-lg px-2 py-2 text-[11px] outline-none" />
+                <button onClick={() => update("social_links", settings.social_links.filter((_: any, j: number) => j !== i))} className="p-2 text-red-500"><Trash2 size={15} /></button>
+              </div>
+            ))}
+            <div className="flex gap-2">
+              <button disabled={(settings.social_links || []).length >= 12} onClick={() => update("social_links", [...(settings.social_links || []), { kind: "facebook", url: "", label: "" }])}
+                className="flex-1 p-2.5 rounded-lg bg-gray-100 text-gray-700 text-[11px] font-bold flex items-center justify-center gap-1 disabled:opacity-40"><Plus size={14} /> إضافة رابط</button>
+              <button onClick={() => saveSettings()} disabled={saving} className="flex-1 p-2.5 rounded-lg bg-[var(--brand)] text-white text-[11px] font-bold disabled:opacity-40">حفظ الروابط</button>
+            </div>
+          </div>
+        </div>
+      </SectionCard>
+
+      {/* ===== نمط الهيدر ===== */}
+      <SectionCard icon={<LayoutGrid size={16} className="text-indigo-500" />} title="الهيدر (الشريط العلوي)">
+        <div className="space-y-3">
+          <p className="text-xs font-bold text-gray-600">
+            الأسلوب الجديد: شريط بلون المتجر، الشعار أقصى اليسار ثم اسم المتجر ثم الإشعارات ثم الرتبة ثم زر (+) والعملة والرصيد ثم القائمة الجانبية. الأسلوب القديم كما هو حالياً.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            {[{ val: "modern", label: "الأسلوب الجديد" }, { val: "classic", label: "الأسلوب القديم" }].map(opt => (
+              <button key={opt.val} onClick={() => { update("header_style", opt.val); saveSettings({ header_style: opt.val }); }}
+                className={`p-3 rounded-lg border text-[11px] font-bold transition-colors ${settings.header_style === opt.val ? "bg-blue-50 border-[var(--brand)] text-[var(--brand)]" : "bg-gray-50 border-gray-100 text-gray-500"}`}>{opt.label}</button>
+            ))}
+          </div>
+          <div className="flex gap-2">
+            <input value={settings.store_name || ""} maxLength={40} onChange={e => update("store_name", e.target.value)} placeholder="اسم المتجر (يظهر في الهيدر الجديد)"
+              className="flex-1 min-w-0 bg-gray-50 border border-gray-100 rounded-lg px-3 py-2.5 text-xs outline-none" />
+            <button onClick={() => saveSettings()} disabled={saving} className="px-4 rounded-lg bg-[var(--brand)] text-white text-[11px] font-bold disabled:opacity-40">حفظ</button>
+          </div>
+        </div>
+      </SectionCard>
+
+      {/* ===== نمط الأزرار السفلية ===== */}
+      <SectionCard icon={<LayoutGrid size={16} className="text-rose-500" />} title="الأزرار السفلية">
+        <div className="space-y-2">
+          <p className="text-xs font-bold text-gray-600">
+            الأسلوب الجديد: دفعاتي ← شحن الرصيد ← الرئيسية (زر دائري بارز) ← طلباتي ← حسابي، وتتلوّن الدائرة خلف الزر المضغوط. الأسلوب القديم: الرئيسية ← شحن الرصيد ← الطلبات ← حسابي.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            {[{ val: "modern", label: "الأسلوب الجديد" }, { val: "classic", label: "الأسلوب القديم" }].map(opt => (
+              <button key={opt.val} onClick={() => { update("bottom_nav_style", opt.val); saveSettings({ bottom_nav_style: opt.val }); }}
+                className={`p-3 rounded-lg border text-[11px] font-bold transition-colors ${settings.bottom_nav_style === opt.val ? "bg-blue-50 border-[var(--brand)] text-[var(--brand)]" : "bg-gray-50 border-gray-100 text-gray-500"}`}>{opt.label}</button>
+            ))}
+          </div>
+        </div>
+      </SectionCard>
+
+      {/* ===== [PHASE-1] الشريط النصي المتحرك بالصفحة الرئيسية ===== */}
+      <SectionCard icon={<Type size={16} className="text-red-500" />} title="الشريط النصي المتحرك">
+        <div className="space-y-3">
+          <p className="text-xs font-bold text-gray-600">
+            شريط نص متحرك يظهر تحت البانر مباشرة (وفوق البحث إن كان مفعّلاً) بلون الموقع الأساسي. إذا عُطّل لا يظهر نهائياً.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            {[
+              { val: true, label: "مُفعَّل" },
+              { val: false, label: "مُعطَّل" },
+            ].map((opt) => (
+              <button
+                key={String(opt.val)}
+                onClick={() => { update("marquee_enabled", opt.val); saveSettings({ marquee_enabled: opt.val }); }}
+                className={`p-3 rounded-lg border text-[11px] font-bold transition-colors ${
+                  !!settings.marquee_enabled === opt.val ? "bg-blue-50 border-[var(--brand)] text-[var(--brand)]" : "bg-gray-50 border-gray-100 text-gray-500"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <textarea
+            dir="rtl"
+            placeholder="اكتب نص الشريط (جملة كاملة بأي طول)"
+            className="w-full p-3 bg-gray-50 rounded-lg text-sm outline-none h-24 resize-none"
+            maxLength={2000}
+            value={settings.marquee_text || ""}
+            onChange={(e) => update("marquee_text", e.target.value)}
+          />
+          <button
+            onClick={() => saveSettings()}
+            className="w-full py-2.5 rounded-lg bg-[var(--brand)] text-white text-xs font-bold"
+          >
+            حفظ نص الشريط
+          </button>
+        </div>
+      </SectionCard>
+
       {/* ===== B3. حجم الخط ===== */}
       <SectionCard icon={<Type size={16} className="text-violet-500" />} title="حجم الخط">
         <div className="space-y-2">
@@ -737,6 +907,54 @@ const AdminAppearancePage = ({ adminFetch }: { adminFetch: any }) => {
             </div>
           </div>
         ))}
+      </SectionCard>
+
+      {/* ===== ألوان العناصر ===== */}
+      <SectionCard icon={<Palette size={16} className="text-pink-500" />} title="ألوان العناصر (تخصيص لكل عنصر)">
+        <p className="text-[10px] text-gray-400 leading-relaxed">
+          اختر لوناً خاصاً لأي عنصر ليظهر به بدل لون الموقع (مثلاً السعر بالأبيض). اضغط «افتراضي» لإرجاع العنصر للون الموقع.
+        </p>
+        {ELEMENT_COLOR_FIELDS.map((f) => {
+          const cur: string = (settings.element_colors || {})[f.key] || "";
+          const setColor = (v: string) => update("element_colors", { ...(settings.element_colors || {}), [f.key]: v });
+          return (
+            <div key={f.key} className="flex items-center gap-2 pt-2 border-t border-gray-50">
+              <div className="flex-1 min-w-0">
+                <p className="text-xs font-bold text-gray-700">{f.label}</p>
+                <p className="text-[10px] text-gray-400 truncate">{f.hint}</p>
+              </div>
+              <input
+                type="color"
+                value={/^#[0-9a-fA-F]{6}$/.test(cur) ? cur : "#000000"}
+                onChange={(e) => setColor(e.target.value)}
+                className="w-9 h-9 rounded-lg border border-gray-200 bg-white p-0.5 cursor-pointer shrink-0"
+                aria-label={f.label}
+              />
+              <span className="w-[62px] text-center text-[10px] font-mono text-gray-500 shrink-0" dir="ltr">{cur || "افتراضي"}</span>
+              <button
+                type="button"
+                disabled={!cur}
+                onClick={() => {
+                  const next = { ...(settings.element_colors || {}) };
+                  delete next[f.key];
+                  update("element_colors", next);
+                  saveSettings({ element_colors: next });
+                }}
+                className="shrink-0 px-2.5 py-1.5 bg-gray-50 border border-gray-100 rounded-lg text-[10px] font-bold text-gray-500 disabled:opacity-30"
+              >
+                افتراضي
+              </button>
+            </div>
+          );
+        })}
+        <button
+          type="button"
+          onClick={() => saveSettings()}
+          disabled={saving}
+          className="w-full py-2.5 rounded-lg bg-[var(--brand)] text-white text-xs font-bold disabled:opacity-40"
+        >
+          {saving ? "جارِ الحفظ..." : "حفظ الألوان"}
+        </button>
       </SectionCard>
 
       {/* ===== C. إعدادات الشبكة ===== */}

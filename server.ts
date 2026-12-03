@@ -1,5 +1,11 @@
 import "dotenv/config";
 import express from "express";
+import { createBotPricing, botNormEmail, botValidEmail, botValidPhone } from "./botHelpers";
+import { createStoreCore, CoreError } from "./storeCore";
+import { createAgentCore } from "./agentCore";
+import { createAdminExtras } from "./adminBotExtras";
+import { createUserExtras } from "./userBotExtras";
+import { loadDiscountRules, resolveDiscountPercent, sanitizeRulesInput, maxDiscountPercentForCost, pickMostSpecificRule } from "./discountEngine";
 import helmet from "helmet";
 import hpp from "hpp";
 import { createServer as createViteServer } from "vite";
@@ -39,7 +45,7 @@ import {
   authenticate, adminAuth, requireSelf, setBanLookup, setAdminSessionRevokedCheck,
   authLimiter, forgotPassLimiter, orderLimiter, chatLimiter, uploadLimiter, generalLimiter, strictLimiter, otpLimiter,
   adminLoginLimiter,
-  masterSecurityMiddleware, ipBanCheck, botDetection, injectionGuard, setHoneypotAlertHook,
+  masterSecurityMiddleware, ipBanCheck, botDetection, injectionGuard, setHoneypotAlertHook, listAutoBans, liftAutoBans,
   securityHeaders, corsMiddleware,
   isValidEmail, isValidPhone, isValidPassword, isValidAdminPassword, isValidName,
   isValidId, isValidQuantity, isValidAmount,
@@ -79,6 +85,25 @@ if (!supabaseUrl || !supabaseKey) {
 
 const supabase = createClient(supabaseUrl, supabaseKey);
 initAuditLogger(supabase);
+
+// [FIX-PAGINATION] PostgREST يُطبّق حدّاً افتراضياً (1000 صف) على كل استعلام SELECT
+// بلا .range()/.limit() صريح، ويُسقِط أي صف بعده بصمت (بلا خطأ). مع متجر يملك آلاف
+// المنتجات بقسم واحد، أي استعلام "كل منتجات هذا القسم" بلا هذه الدالة كان يُخفي
+// بصمت كل منتج يقع بعد الصف الألف. تجلب هذه الدالة كل الصفوف بصفحات متتالية
+// (1000 لكل صفحة، وهو أقصى ما يسمح به PostgREST) حتى تنتهي النتائج فعلاً.
+const PRODUCTS_FETCH_PAGE_SIZE = 1000;
+async function fetchAllRowsPaged<T = any>(
+  buildQuery: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PRODUCTS_FETCH_PAGE_SIZE) {
+    const { data: page, error } = await buildQuery(from, from + PRODUCTS_FETCH_PAGE_SIZE - 1);
+    if (error) throw error;
+    rows.push(...(page || []));
+    if (!page || page.length < PRODUCTS_FETCH_PAGE_SIZE) break;
+  }
+  return rows;
+}
 
 // --- Web Push Configuration ---
 let vapidKeys = {
@@ -576,6 +601,16 @@ const ADMIN_MENU_TREE: AdminMenuNode = {
       children: [
         { section: "users_search", label: "🔍 بحث عن مستخدم" },
         { section: "users_list", label: "📋 كل المستخدمين" },
+        { section: "identity", label: "🛡️ توثيق الهوية", perm: "manual_topup" },
+        { section: "auto_bans", label: "🔓 رفع الحظر التلقائي" },
+      ],
+    },
+    {
+      section: "pricing", label: "🏷️ الخصومات والأرباح", perm: "manage_products",
+      children: [
+        { section: "pricing_discounts", label: "🏷️ قواعد الخصم", perm: "manage_products" },
+        { section: "pricing_bulk", label: "📈 الربح بالجملة", perm: "manage_products" },
+        { section: "pricing_ranks", label: "🏅 الرتب", perm: "manage_rewards" },
       ],
     },
     {
@@ -851,6 +886,7 @@ async function renderOrderDetail(bot: TelegramBot, chatId: number, orderId: stri
     `👤 العميل: ${userName}`,
     `🔢 رقم الدخول: #${order.user_id}`,
     `📦 المنتج: ${productName}`,
+    `🔢 الكمية: ${order.order_items?.[0]?.quantity ?? "—"}`,
     `💵 الإجمالي: ${order.total_amount}`,
     `📌 الحالة: ${orderStatusLabel(order)}`,
     `🗓️ التاريخ: ${dateStr}`,
@@ -921,7 +957,7 @@ async function renderPendingTransactions(bot: TelegramBot, chatId: number, page:
 
   const keyboard: any[][] = [];
   if (pageTxs.length === 0) {
-    lines.push("لا توجد معاملات قيد الانتظار حاليًا.");
+    lines.push("لا توجد معاملات يدوية قيد الانتظار حاليًا.");
   } else {
     for (const t of pageTxs) {
       const userName = t.users?.name || "مستخدم محذوف";
@@ -933,6 +969,27 @@ async function renderPendingTransactions(bot: TelegramBot, chatId: number, page:
         { text: "❌ رفض", callback_data: `reject_tx_${t.id}` },
       ]);
       keyboard.push([{ text: "✏️ تعديل قيمة الرصيد", callback_data: `edit_amount_tx_${t.id}` }]);
+    }
+  }
+
+  // [INVOICES] فواتير الدفع التلقائي غير المعالجة (معلّقة/منتهية بالزمن) — قبول أو إلغاء مباشر مثل لوحة التحكم
+  if (safePage === 0) {
+    const { data: invs } = await supabase.from("shamcash_invoices")
+      .select("id, invoice_number, amount, currency, status, expires_at, created_at, gateway_code, users(id, name), payment_methods(name)")
+      .in("status", ["pending", "expired"])
+      .not("invoice_number", "like", "AUTO-%")
+      .order("created_at", { ascending: false }).limit(10);
+    if (invs && invs.length) {
+      lines.push("", "🧾 فواتير بانتظار البت:", "");
+      for (const inv of invs as any[]) {
+        const expired = inv.status === "expired" || (inv.expires_at && new Date(inv.expires_at).getTime() < Date.now());
+        const cur = inv.currency === "USD" ? "$" : inv.currency === "USDT" ? "USDT" : "ل.س";
+        lines.push(`🧾 فاتورة ${inv.invoice_number} — ${inv.users?.name || "مستخدم محذوف"} (#${inv.users?.id ?? "-"})\nالمبلغ: ${inv.amount} ${cur} | ${inv.payment_methods?.name || "—"}\nالحالة: ${expired ? "منتهية المهلة" : "معلّقة"} | ${inv.created_at ? new Date(inv.created_at).toLocaleString("ar-EG") : "-"}`, "");
+        keyboard.push([
+          { text: `✅ قبول فاتورة #${inv.id}`, callback_data: `inv_ok_${inv.id}` },
+          { text: "🚫 إلغاء", callback_data: `inv_x_${inv.id}` },
+        ]);
+      }
     }
   }
 
@@ -1322,7 +1379,7 @@ async function renderStoreEditPriceListPage(bot: TelegramBot, chatId: number, pa
     await bot.sendMessage(chatId, "⛔ لا تملك صلاحية هذا الإجراء.");
     return;
   }
-  const { data: items } = await supabase.from("products").select("id, name, price").order("id");
+  const items = await fetchAllRowsPaged((f, t) => supabase.from("products").select("id, name, price").order("id").range(f, t));
   const list = items || [];
   const totalPages = Math.max(1, Math.ceil(list.length / STORE_EDIT_PRICE_PER_PAGE));
   const safePage = Math.min(Math.max(0, page), totalPages - 1);
@@ -1352,6 +1409,7 @@ async function renderStoreEditPriceListPage(bot: TelegramBot, chatId: number, pa
 async function renderStorePaymentMethodsMenu(bot: TelegramBot, chatId: number, messageId?: number) {
   const breadcrumb = `${ADMIN_MENU_TREE.label} ← 🏪 المتجر ← 💳 طرق الدفع`;
   const keyboard: any[][] = [
+    [{ text: "🔧 خيارات الدفع (توثيق الهوية / QR)", callback_data: "x:pmf:list:0" }],
     [{ text: "🗑️ حذف طريقة دفع", callback_data: buildCallbackData("store_del_pm", "open", "-", "0") }],
     BACK_HOME_ROW,
   ];
@@ -1377,6 +1435,7 @@ async function renderSettingsStoreMenu(bot: TelegramBot, chatId: number, message
   const breadcrumb = `${ADMIN_MENU_TREE.label} ← ⚙️ إعدادات المتجر`;
   const keyboard: any[][] = [
     [{ text: "🔧 إعدادات أخرى (تقنية/بوتات/AI)", callback_data: buildCallbackData("settings_other", "open") }],
+    [{ text: "📢 الشريط المتحرك (الصفحة الرئيسية)", callback_data: "x:mqe:open" }],
     [{ text: "📜 سجل النشاطات", callback_data: "menu:settings_activity_log:open:-:0" }],
     BACK_HOME_ROW,
   ];
@@ -1468,11 +1527,11 @@ async function renderStoreInventoryPage(bot: TelegramBot, chatId: number, page: 
     await bot.sendMessage(chatId, "⛔ لا تملك صلاحية هذا القسم.");
     return;
   }
-  const { data: products } = await supabase
+  const products = await fetchAllRowsPaged((f, t) => supabase
     .from("products")
     .select("id, name, inventory_group_id")
     .not("inventory_group_id", "is", null)
-    .order("name");
+    .order("name").order("id").range(f, t));
   const list = products || [];
   const totalPages = Math.max(1, Math.ceil(list.length / STORE_INVENTORY_PER_PAGE));
   const safePage = Math.min(Math.max(0, page), totalPages - 1);
@@ -1648,6 +1707,45 @@ async function renderActivityLogPage(bot: TelegramBot, chatId: number, messageId
 // استدعاء داخلي لمسار REST الرسمي POST /api/admin/orders/:id/status لضمان
 // أن يبقى مصدر الحقيقة (منطق الأعمال + إشعارات userBot) واحداً فقط، سواء من
 // لوحة التحكم (Web) أو من adminBot.
+// [INVOICES] استدعاء داخلي لمسارات قبول/إلغاء الفواتير بلوحة التحكم من بوت الأدمن — نفس منطق اللوحة حرفياً
+async function callInvoiceActionEndpoint(invoiceId: string | number, action: "approve" | "cancel"): Promise<{ success: boolean; error?: string; addedUsd?: number }> {
+  try {
+    const internalAdminToken = createAdminToken(undefined, "telegram-bot-internal", false);
+    const path = action === "approve" ? "approve" : "reject";
+    const resp = await fetch(`http://127.0.0.1:${process.env.PORT || 3100}/api/admin/shamcash-invoices/${invoiceId}/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-admin-token": internalAdminToken },
+      body: JSON.stringify(action === "cancel" ? { mode: "cancel" } : {}),
+    });
+    const json: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) return { success: false, error: json?.error || `HTTP ${resp.status}` };
+    return { success: true, addedUsd: json?.addedUsd };
+  } catch (e: any) {
+    return { success: false, error: e?.message || "network error" };
+  }
+}
+
+// [INVOICES] يضمن وجود حجز transactions بحالة pending_verification للفاتورة — الفواتير المنتهية
+// بالزمن يُحذف حجزها تلقائياً، فنعيد إنشاءه هنا ليتمكن الأدمن من قبولها يدوياً بعد انتهائها.
+async function ensureInvoiceReservation(inv: any): Promise<{ txId: number; created: boolean } | null> {
+  if (inv.transaction_id) {
+    const { data: tx } = await supabase.from("transactions").select("id, status").eq("id", inv.transaction_id).maybeSingle();
+    if (tx?.status === "pending_verification") return { txId: Number(tx.id), created: false };
+    if (tx) return null; // الحجز عولج بالفعل (مقبول/مرفوض) — لا نُنشئ حجزاً ثانياً
+  }
+  const { data: newTx, error } = await supabase.from("transactions").insert({
+    user_id: inv.user_id,
+    payment_method_id: inv.payment_method_id,
+    amount: parseFloat(String(inv.amount)) || 0,
+    tx_number: `INV_ADMIN_${inv.id}_${Date.now()}`,
+    status: "pending_verification",
+    note: `حجز أُعيد إنشاؤه لقبول يدوي لفاتورة ${inv.invoice_number}`,
+  }).select("id").single();
+  if (error || !newTx) return null;
+  await supabase.from("shamcash_invoices").update({ transaction_id: newTx.id }).eq("id", inv.id);
+  return { txId: Number(newTx.id), created: true };
+}
+
 async function callOrderStatusEndpoint(
   orderId: string | number,
   status?: string,
@@ -1680,7 +1778,7 @@ async function callOrderStatusEndpoint(
 // [نظام إشعارات ذكي] نص موجز نهائي يستبدل إشعار الطلب الأصلي بعد البت به (قبول/رفض/تعديل)
 // حتى لا يبقى الإشعار القديم بأزرار نشطة قابلة للضغط عليها من جديد بالخطأ.
 async function buildOrderNotificationSummary(orderId: string | number): Promise<string> {
-  const { data: order } = await supabase.from("orders").select("id, status, user_id, total_amount, admin_response, users(name)").eq("id", orderId).maybeSingle();
+  const { data: order } = await supabase.from("orders").select("id, status, user_id, total_amount, admin_response, users(name), order_items(quantity)").eq("id", orderId).maybeSingle();
   if (!order) return `📦 الطلب #${orderId} — ❓ تعذّر جلب الحالة الحالية.`;
   const userName = (order as any).users?.name || "مستخدم محذوف";
   // [FIX-ROOT-CAUSE] نفس إصلاح renderOrderDetail: عرض ID اللاعب المعدَّل المعلَّق (إن وُجد)
@@ -1690,6 +1788,7 @@ async function buildOrderNotificationSummary(orderId: string | number): Promise<
     `📦 طلب #ORD${order.id} (مُحدَّث)`,
     "",
     `👤 العميل: ${userName} (#${order.user_id})`,
+    `🔢 الكمية: ${(order as any).order_items?.[0]?.quantity ?? "—"}`,
     `💵 الإجمالي: ${order.total_amount}`,
     `📌 الحالة الحالية: ${orderStatusLabel(order)}`,
     order.admin_response ? `💬 آخر رد: ${order.admin_response}` : "",
@@ -1801,7 +1900,7 @@ async function sendMainMenu(chatId: number, user: any, bot: TelegramBot) {
   const { data: setting } = await supabase.from("settings").select("value").eq("key", "support_whatsapp").single();
   const whatsappLink = setting ? `https://wa.me/${setting.value.replace("+", "")}` : "https://t.me/your_support_username";
 
-  bot.sendMessage(chatId, `أهلاً بك ${user.name} في القائمة الرئيسية:`, {
+  bot.sendMessage(chatId, `أهلاً بك ${user.name}${userExtras.verifiedMark(user)} في القائمة الرئيسية:`, {
     reply_markup: {
       keyboard: [
         [{ text: "📄 سياسة الخصوصية" }, { text: "💬 الدعم الفني" }],
@@ -1813,10 +1912,14 @@ async function sendMainMenu(chatId: number, user: any, bot: TelegramBot) {
 
   // [نظام تنقّل ذكي] هذه رسالة اللوحة الرئيسية القابلة للتعديل لاحقاً — تُرسل دائماً كرسالة
   // جديدة هنا (بداية جلسة/عودة للرئيسية)، وتُسجَّل كلوحة نشطة حتى تُعدَّل عند التنقل بعدها.
-  const sentPanel = await bot.sendMessage(chatId, "الخيارات المتاحة:", {
+  // [PHASE-BOTS] الشريط النصي المتحرك (إن فعّله الأدمن) + صف الرتبة/التوثيق — كالموقع
+  const marquee = await userExtras.marqueeLine();
+  const extraRows = await userExtras.mainMenuRows(user);
+  const sentPanel = await bot.sendMessage(chatId, `${marquee}الخيارات المتاحة:`, {
     reply_markup: {
       inline_keyboard: [
         [{ text: "👤 معلوماتي", callback_data: "my_info" }, { text: "💰 رصيدي", callback_data: "my_balance" }],
+        ...extraRows,
         [{ text: "💳 دفعاتي", callback_data: "my_payments" }, { text: "📦 طلباتي", callback_data: "my_orders" }],
         [{ text: "🚀 شحن التطبيقات", callback_data: "charge_apps" }],
         [{ text: "💳 شحن الرصيد", callback_data: "topup_balance" }],
@@ -1830,93 +1933,303 @@ async function sendMainMenu(chatId: number, user: any, bot: TelegramBot) {
   if (sentPanel?.message_id) userActivePanelMessage.set(chatId, sentPanel.message_id);
 }
 
-// --- Process Bot Order (Supabase) ---
-async function processBotOrder(chatId: number, user: any, product: any, price: number, extraData: any, quantity: number = 1) {
+// --- صافي ربح الطلب (يُستخدم حصراً لحساب عمولة الإحالة) ---
+// external_api: التكلفة = سعر المزوّد للوحدة (cost_price المحفوظ) × الكمية.
+// غير ذلك: default_profit للمنتج (ربح الوحدة) × الكمية. بلا أي معلومة تكلفة/ربح → 0.
+function computeOrderNetProfit(product: any, total: number, qty: number, costPerUnit: number): number {
+  const q = Math.max(1, Number(qty) || 1);
+  if (product?.store_type === "external_api" && costPerUnit > 0) {
+    return Math.max(0, total - costPerUnit * q);
+  }
+  const dp = product?.default_profit;
+  if (dp !== undefined && dp !== null && dp !== "" && !isNaN(parseFloat(String(dp)))) {
+    return Math.max(0, parseFloat(String(dp)) * q);
+  }
+  return 0;
+}
+
+// ============================================================
+// [BOT-PARITY] أدوات تطابق الموقع: نسبة الخصم الفعلية للمستخدم (VIP/رتبة/مدى الحياة/مؤقت/منتج واحد) عبر
+// محرك القواعد نفسه + حماية التكلفة — لتكون أسعار البوت مطابقة تماماً لأسعار الموقع.
+// ============================================================
+const { botDiscountPercent, botFinalPrice } = createBotPricing(supabase);
+const storeCore = createStoreCore(supabase);
+const agentCore = createAgentCore(supabase); // [AGENTS]
+
+// إشعار المستخدم (تيليجرام) بنتيجة طلب توثيق الهوية — يُستدعى من الموقع ومن بوت الأدمن معاً
+async function notifyIdentityResult(userId: number | string, approved: boolean, reason?: string) {
+  const { data: u } = await supabase.from("users").select("telegram_chat_id").eq("id", userId).maybeSingle();
+  if (!u?.telegram_chat_id || !userBot) return;
+  const text = approved
+    ? "✅ تم توثيق هويتك بنجاح! ستظهر علامة التوثيق الزرقاء بجانب اسمك."
+    : `❌ تم رفض طلب توثيق الهوية.\nالسبب: ${reason || "—"}\n\nيمكنك إرسال طلب جديد بصور أوضح من «🛡️ توثيق الهوية».`;
+  try { await userBot.sendMessage(u.telegram_chat_id, text); } catch {}
+}
+
+// [PHASE-BOTS] قبول عملية شحن بنفس منطق الموقع تماماً (بونص/عمولة طريقة الدفع + قفل ذرّي ضد القبول المزدوج
+// + إحصائيات الشحن + إشعار داخل التطبيق/تيليجرام). يستخدمها بوت الأدمن بدل الإضافة المباشرة للرصيد.
+async function approveTransactionCore(txId: number | string, customAmount?: number): Promise<{ ok: boolean; finalAmount?: number; error?: string }> {
+  const { data: tx, error: txErr } = await supabase.from("transactions").select("*").eq("id", txId).single();
+  if (txErr || !tx) return { ok: false, error: "العملية غير موجودة" };
+  if (tx.status !== "pending") return { ok: false, error: "تمت معالجة هذه العملية بالفعل" };
+  const baseAmount = (customAmount !== undefined && Number.isFinite(customAmount) && customAmount > 0) ? customAmount : Number(tx.amount);
+  let finalAmount = baseAmount;
+  let bonusSnapshot: { bonus_type: string | null; bonus_percent: number | null } = { bonus_type: null, bonus_percent: null };
+  if (tx.payment_method_id) {
+    const { data: pmForBonus } = await supabase.from("payment_methods").select("bonus_type, bonus_percent").eq("id", tx.payment_method_id).maybeSingle();
+    finalAmount = applyPaymentMethodBonus(baseAmount, pmForBonus);
+    if (pmForBonus?.bonus_type && pmForBonus?.bonus_percent) bonusSnapshot = { bonus_type: pmForBonus.bonus_type, bonus_percent: pmForBonus.bonus_percent };
+  }
+  const { data: casRows, error: casErr } = await supabase.from("transactions")
+    .update({ status: "approved", amount: finalAmount, original_amount: baseAmount, bonus_type: bonusSnapshot.bonus_type, bonus_percent: bonusSnapshot.bonus_percent })
+    .eq("id", txId).eq("status", "pending").select("id");
+  if (casErr) return { ok: false, error: "تعذّر تحديث العملية" };
+  if (!Array.isArray(casRows) || casRows.length === 0) return { ok: false, error: "تمت معالجة هذه العملية بالفعل" };
+  const { error: incErr } = await supabase.rpc("increment_balance", { user_id_param: tx.user_id, amount_param: finalAmount });
+  if (incErr) {
+    notifyAdmins("system_alerts", `🚨 عملية شحن #${txId} صارت "approved" لكن فشلت إضافة الرصيد فعلياً للمستخدم #${tx.user_id}. يتطلب تدخلاً يدوياً عاجلاً.`);
+    return { ok: false, error: "فشلت إضافة الرصيد" };
+  }
   try {
-    const safeQty = Math.max(1, Math.floor(Number(quantity) || 1));
-    const { data: order, error: orderErr } = await supabase.from("orders").insert({
-      user_id: user.id,
-      total_amount: price,
-      meta: JSON.stringify(extraData)
-    }).select().single();
+    const { data: st } = await supabase.from("user_stats").select("total_recharge_sum").eq("user_id", tx.user_id).single();
+    await supabase.from("user_stats").update({ total_recharge_sum: Number(st?.total_recharge_sum || 0) + finalAmount }).eq("user_id", tx.user_id);
+  } catch (e) { console.error("[approveTransactionCore] stats:", e); }
+  try {
+    const { data: n } = await supabase.from("notifications").insert({ user_id: tx.user_id, title: "تم قبول الشحن", message: `تمت إضافة ${finalAmount}$ إلى رصيدك بنجاح.`, type: "success" }).select("id, created_at").single();
+    if (n?.id) pushUserNotification(tx.user_id, { id: n.id, title: "تم قبول الشحن", message: `تمت إضافة ${finalAmount}$ إلى رصيدك بنجاح.`, type: "success", created_at: n.created_at }).catch(() => {});
+  } catch (e) { console.error("[approveTransactionCore] notification:", e); }
+  return { ok: true, finalAmount };
+}
 
-    if (orderErr) throw orderErr;
+// [PHASE-BOTS] ميزات بوت المستخدمين الجديدة (توثيق الهوية، الرتب، QR، الشريط، علامة ✅)
+const userExtras = createUserExtras({ supabase, storeCore, getBot: () => userBot, states: userStates });
 
-    // حفظ سعر التكلفة لحظة الشراء لضمان صحة حساب الأرباح لاحقاً
-    const botCostPrice = parseFloat(String(product.price_per_unit || 0)) || 0;
-    await supabase.from("order_items").insert({
-      order_id: order.id,
-      product_id: product.id,
-      price_at_purchase: product.price,
-      quantity: safeQty,
-      extra_data: JSON.stringify({ ...extraData, cost_price: botCostPrice })
-    });
-
-    // =================== [SECURITY FIX] خصم رصيد ذرّي (Compare-And-Swap) ===================
-    // نفس ثغرة Race Condition (TOCTOU — CWE-362) الموجودة سابقاً في createOrderCore، وهنا
-    // النافذة الزمنية للتلاعب أوسع بكثير: كائن `user` قد يكون قُرئ قبل عدة خطوات محادثة
-    // (انتظار إدخال المستخدم لبيانات المنتج)، فقد يتغيّر رصيده الفعلي كثيراً في هذه الأثناء.
-    // الإصلاح: إعادة قراءة الرصيد الحالي والتحقق من كفايته، ثم تحديث ذرّي مشروط
-    // (UPDATE ... WHERE balance = القيمة المقروءة للتو) مع إعادة محاولة عند التعارض.
-    let botDebited = false;
-    for (let attempt = 0; attempt < 5 && !botDebited; attempt++) {
-      const { data: freshUser, error: freshErr } = await supabase
-        .from("users").select("balance").eq("id", user.id).single();
-      if (freshErr || !freshUser) break;
-      const freshBalance = Number(freshUser.balance);
-      if (freshBalance < price) {
-        await supabase.from("orders").update({ status: "cancelled", admin_response: "الرصيد غير كافٍ عند التنفيذ الفعلي" }).eq("id", order.id);
-        userBot?.sendMessage(chatId, "❌ رصيدك غير كافٍ لإتمام هذا الطلب. تم إلغاء الطلب ولم يُخصم أي رصيد.");
-        return;
-      }
-      const { data: casRows, error: casErr } = await supabase
-        .from("users")
-        .update({ balance: freshBalance - price })
-        .eq("id", user.id)
-        .eq("balance", freshBalance) // شرط الذرّية — يمنع التزامن من خصم رصيد أقل من المطلوب
-        .select("id");
-      if (!casErr && Array.isArray(casRows) && casRows.length > 0) { botDebited = true; break; }
-    }
-    if (!botDebited) {
-      await supabase.from("orders").update({
-        status: "pending_admin",
-        admin_response: "تعذّر خصم الرصيد بعد عدة محاولات (تعارض طلبات متزامنة) — يتطلب مراجعة يدوية"
-      }).eq("id", order.id);
-      logSecurityEvent("bot-order-balance-cas-failed", { path: "/telegram-bot", method: "BOT", headers: {}, socket: {} } as any, `userId:${user.id} orderId:${order.id} price:${price}`);
-      notifyAdmins("system_alerts", `⚠️ تعذّر خصم رصيد طلب البوت #ORD${order.id} تلقائياً بسبب تعارض طلبات متزامنة. يتطلب مراجعة يدوية فورية.`);
-      userBot?.sendMessage(chatId, "⚠️ تعذّر إتمام العملية بسبب ضغط طلبات متزامن، تم تعليق الطلب لمراجعة الإدارة.");
+// [PHASE-BOTS] مراقب طلبات توثيق الهوية الجديدة: يُبلغ أدمن البوت بأي طلب جديد (من الموقع أو من بوت المستخدمين)
+// دون تكرار. يعمل كل دقيقة؛ المعرّف الأخير في الذاكرة يبدأ من آخر طلب موجود عند التشغيل (لا إشعارات قديمة).
+let identityWatcherLastId: number | null = null;
+let identityWatcherTimer: any = null;
+async function identityWatcherTick() {
+  try {
+    if (identityWatcherLastId === null) {
+      const { data: mx } = await supabase.from("identity_verifications").select("id").order("id", { ascending: false }).limit(1).maybeSingle();
+      identityWatcherLastId = Number(mx?.id) || 0;
       return;
     }
-    // ========================================================================================
-
-    // Referral commission (dynamic from settings)
-    if (user.referred_by_id) {
-      const { data: refCommSetting1 } = await supabase.from("settings").select("value").eq("key", "referral_commission").single();
-      const refCommRate1 = parseFloat(refCommSetting1?.value || "5") / 100;
-      const commission = price * refCommRate1;
-      await supabase.rpc("increment_balance", { user_id_param: user.referred_by_id, amount_param: commission });
-      await supabase.from("transactions").insert({ user_id: user.referred_by_id, amount: commission, note: "عمولة إحالة", status: "approved" });
+    const { data: fresh } = await supabase.from("identity_verifications")
+      .select("id, user_id, created_at").eq("status", "pending").gt("id", identityWatcherLastId).order("id", { ascending: true }).limit(20);
+    for (const r of fresh || []) {
+      identityWatcherLastId = Math.max(identityWatcherLastId, Number(r.id));
+      const { data: u } = await supabase.from("users").select("name").eq("id", r.user_id).maybeSingle();
+      notifyAdmins("topup_transactions",
+        `🛡️ طلب توثيق هوية جديد #${r.id}\n\n👤 ${u?.name || "مستخدم"} (#${r.user_id})\n🗓️ ${new Date(r.created_at).toLocaleString("ar-EG")}`,
+        { reply_markup: { inline_keyboard: [[{ text: "🛡️ مراجعة الطلب", callback_data: `x:idn:view:${r.id}:pending` }]] } });
     }
+  } catch (e) { console.error("[IDENTITY WATCHER]", e); }
+}
+if (!identityWatcherTimer) identityWatcherTimer = setInterval(identityWatcherTick, 60000);
 
-    userBot?.sendMessage(chatId, `✅ تمت عملية الشراء بنجاح!\nرقم الطلب: ${order.id}\nالمنتج: ${product.name}\nالمبلغ المخصوم: ${price.toFixed(2)}$`);
+// [PHASE-BOTS] ميزات بوت الأدمن الجديدة (توثيق، خصومات، ربح بالجملة، رتب، خيارات الدفع، الشريط)
+// ============================================================
+// [AUTO-BANS] الحظر التلقائي المؤقت (فخ العسل، تجاوز حد الطلبات، أدوات المسح، بصمة الجهاز...)
+// محفوظ في ذاكرة كل خادم (المتجر + لوحة الأدمن). هذه الدوال تجمعه من الخادمين، تربطه بالحسابات
+// (عبر توكن الحساب لحظة الحظر + عناوين IP في user_sessions)، وتسمح برفعه — تُستخدم من صفحة
+// "رفع الحظر التلقائي" في اللوحة ومن بوت الأدمن معاً.
+// ============================================================
+const STORE_INTERNAL_URL = (process.env.USER_SERVER_URL || "http://127.0.0.1:3101").replace(/\/+$/, "");
+type AutoBanServer = "store" | "admin";
+export interface AutoBanView {
+  id: string; server: AutoBanServer; type: "ip" | "device"; key: string; reason: string; reason_label: string;
+  until: number; created_at: number | null; strikes: number; permanent: boolean; ips: string[];
+  users: { id: number; name: string; email: string }[];
+}
 
-    const orderDateStr = order.created_at ? new Date(order.created_at).toLocaleString("ar-EG") : new Date().toLocaleString("ar-EG");
-    const extraDataStrBot = formatOrderExtraDataForBot(extraData);
-    const adminMsg = [
-      `🔔 طلب جديد من البوت #ORD${order.id}`,
-      "",
-      `👤 العميل: ${user.name}`,
-      `🔢 رقم الدخول: #${user.id}`,
-      `📦 المنتج: ${product.name} (#${product.id})`,
-      `💵 الإجمالي: ${price}`,
-      `📌 الحالة: ⏳ قيد المراجعة`,
-      `🗓️ التاريخ: ${orderDateStr}`,
-      `🌐 المصدر: 🤖 بوت تيليجرام (ليس API خارجي)`,
-      `📋 بيانات إضافية: ${extraDataStrBot}`,
-    ].join("\n");
-    notifyAdmins("new_orders", adminMsg, { reply_markup: { inline_keyboard: buildOrderNotifyActionRow(order.id) } }, { type: "order", id: order.id });
+function autoBanReasonLabel(reason: string): string {
+  const r = String(reason || "");
+  if (r.startsWith("honeypot:")) return `🍯 فخ عسل (${r.slice(9)})`;
+  if (r.startsWith("rate-limit")) return `⚡ تجاوز حد الطلبات (${r.replace(/^rate-limit:\s*/, "")})`;
+  if (r.startsWith("bot:")) return "🤖 أداة فحص/بوت آلي";
+  if (r === "no-ua") return "🤖 طلبات بدون متصفح";
+  if (r === "injection") return "💉 محاولة حقن (Injection)";
+  if (r.startsWith("invalid-jwt") || r === "invalid-admin-jwt" || r === "invalid-dev-token") return "🔑 جلسة/توكن غير صالح متكرر";
+  if (r.startsWith("idor")) return "🕵️ محاولة الوصول لبيانات حساب آخر";
+  if (r.startsWith("invalid-api-token")) return "🔑 توكن API غير صالح متكرر";
+  if (r === "api-token-ip-not-allowed") return "🌐 استخدام توكن API من IP غير مسموح";
+  if (r.startsWith("sub-admin")) return "👮 محاولة صلاحيات أدمن غير مسموحة";
+  if (r.startsWith("settings-write-denied")) return "⚙️ محاولة تعديل إعدادات ممنوعة";
+  return r || "غير معروف";
+}
+
+async function fetchStoreAutoBans(): Promise<{ ok: boolean; bans: any[] }> {
+  const secret = process.env.ADMIN_INTERNAL_SECRET || "";
+  if (!secret) return { ok: false, bans: [] };
+  try {
+    const r = await fetch(`${STORE_INTERNAL_URL}/api/internal/auto-bans`, { headers: { "x-internal-secret": secret }, signal: AbortSignal.timeout(6000) });
+    if (!r.ok) return { ok: false, bans: [] };
+    const j: any = await r.json();
+    return { ok: true, bans: Array.isArray(j?.bans) ? j.bans : [] };
+  } catch { return { ok: false, bans: [] }; }
+}
+
+async function collectAutoBans(q?: string): Promise<{ bans: AutoBanView[]; storeReachable: boolean }> {
+  const store = await fetchStoreAutoBans();
+  const raw: { server: AutoBanServer; b: any }[] = [
+    ...store.bans.map((b: any) => ({ server: "store" as const, b })),
+    ...listAutoBans().map((b: any) => ({ server: "admin" as const, b })),
+  ];
+  // ربط بالحسابات: من توكن الحساب لحظة الحظر + من سجل الجلسات حسب الـ IP
+  const allIps = new Set<string>(); const allUserIds = new Set<string>();
+  for (const { b } of raw) { for (const ip of b.ips || []) allIps.add(String(ip)); for (const u of b.userIds || []) allUserIds.add(String(u)); }
+  const ipUsers = new Map<string, Set<string>>();
+  if (allIps.size) {
+    const { data } = await supabase.from("user_sessions").select("user_id, ip").in("ip", [...allIps].slice(0, 500)).limit(2000);
+    for (const row of data || []) {
+      const k = String(row.ip); if (!ipUsers.has(k)) ipUsers.set(k, new Set());
+      ipUsers.get(k)!.add(String(row.user_id)); allUserIds.add(String(row.user_id));
+    }
+  }
+  const userMap = new Map<string, { id: number; name: string; email: string }>();
+  const idList = [...allUserIds].filter(x => /^\d+$/.test(x)).slice(0, 1000);
+  if (idList.length) {
+    const { data } = await supabase.from("users").select("id, name, email").in("id", idList);
+    for (const u of data || []) userMap.set(String(u.id), { id: Number(u.id), name: u.name || "", email: u.email || "" });
+  }
+  let bans: AutoBanView[] = raw.map(({ server, b }) => {
+    const ips: string[] = (b.ips || []).map(String);
+    const uids = new Set<string>((b.userIds || []).map(String));
+    for (const ip of ips) for (const u of ipUsers.get(ip) || []) uids.add(u);
+    const users = [...uids].map(id => userMap.get(id)).filter(Boolean).slice(0, 6) as AutoBanView["users"];
+    return {
+      id: `${server}:${b.type}:${b.key}`, server, type: b.type, key: String(b.key), reason: String(b.reason || ""),
+      reason_label: autoBanReasonLabel(b.reason), until: Number(b.until) || 0, created_at: b.createdAt ? Number(b.createdAt) : null,
+      strikes: Number(b.strikes) || 0, permanent: !!b.permanent, ips, users,
+    };
+  });
+  const term = String(q || "").trim().toLowerCase().slice(0, 120);
+  if (term) {
+    // حسابات تطابق البحث (رقم الحساب/الاسم/الإيميل) وعناوين IP التي استخدمتها
+    const matchedIds = new Set<string>(); const matchedIps = new Set<string>();
+    const like = `%${term.replace(/[%_,()]/g, "")}%`;
+    const orParts = [`name.ilike.${like}`, `email.ilike.${like}`];
+    if (/^\d{1,12}$/.test(term)) orParts.push(`id.eq.${term}`);
+    const { data: us } = await supabase.from("users").select("id").or(orParts.join(",")).limit(30);
+    for (const u of us || []) matchedIds.add(String(u.id));
+    if (matchedIds.size) {
+      const { data: ss } = await supabase.from("user_sessions").select("ip").in("user_id", [...matchedIds]).limit(500);
+      for (const r of ss || []) if (r.ip) matchedIps.add(String(r.ip));
+    }
+    bans = bans.filter(b =>
+      b.key.toLowerCase().includes(term) ||
+      b.ips.some(ip => ip.toLowerCase().includes(term) || matchedIps.has(ip)) ||
+      b.users.some(u => matchedIds.has(String(u.id)) || u.name.toLowerCase().includes(term) || u.email.toLowerCase().includes(term))
+    );
+  }
+  bans.sort((a, b) => (b.created_at || 0) - (a.created_at || 0) || b.until - a.until);
+  return { bans, storeReachable: store.ok };
+}
+
+/** يرفع الحظر عن الكل أو عن عناصر محددة (server:type:key) في الخادمين. */
+async function liftAutoBansEverywhere(sel: { all?: boolean; ids?: string[] }): Promise<{ lifted: number; storeOk: boolean }> {
+  const want = { store: { ips: [] as string[], devices: [] as string[] }, admin: { ips: [] as string[], devices: [] as string[] } };
+  for (const id of (sel.ids || []).slice(0, 500)) {
+    const m = /^(store|admin):(ip|device):(.{1,200})$/.exec(String(id));
+    if (!m) continue;
+    const bucket = want[m[1] as AutoBanServer];
+    (m[2] === "ip" ? bucket.ips : bucket.devices).push(m[3]);
+  }
+  let lifted = 0;
+  if (sel.all || want.admin.ips.length || want.admin.devices.length) {
+    lifted += liftAutoBans({ all: !!sel.all, ips: want.admin.ips, devices: want.admin.devices });
+  }
+  let storeOk = true;
+  if (sel.all || want.store.ips.length || want.store.devices.length) {
+    storeOk = false;
+    const secret = process.env.ADMIN_INTERNAL_SECRET || "";
+    if (secret) {
+      try {
+        const r = await fetch(`${STORE_INTERNAL_URL}/api/internal/auto-bans/lift`, {
+          method: "POST", headers: { "Content-Type": "application/json", "x-internal-secret": secret },
+          body: JSON.stringify({ all: !!sel.all, ips: want.store.ips, devices: want.store.devices }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (r.ok) { const j: any = await r.json(); lifted += Number(j?.lifted) || 0; storeOk = true; }
+      } catch { /* storeOk=false */ }
+    }
+  }
+  return { lifted, storeOk };
+}
+
+const adminExtras = createAdminExtras({
+  supabase, storeCore,
+  getBot: () => adminBot,
+  sendOrEdit,
+  hasPerm: adminHasPermission,
+  states: userStates,
+  notifyIdentityResult,
+  uploadImage: (buf: ArrayBuffer) => uploadBufferToImgbb(buf),
+  adminLabel: (id) => `bot:${getAdminEntry(id)?.label || id}`,
+  autoBans: { collect: collectAutoBans, lift: liftAutoBansEverywhere },
+});
+
+// ربط حساب بمحادثة تيليجرام: يفكّ ارتباط أي حساب آخر بنفس المحادثة (وإلا تفشل كل استعلامات .single() لاحقاً)
+async function bindTelegramChat(userId: number | string, chatId: number) {
+  await supabase.from("users").update({ telegram_chat_id: null }).eq("telegram_chat_id", chatId).neq("id", userId);
+  await supabase.from("users").update({ telegram_chat_id: chatId }).eq("id", userId);
+}
+
+// تحديد محاولات الدخول/التحقق لكل محادثة (حماية من تخمين كلمة السر ورمز OTP)
+const botAuthFails = new Map<number, { count: number; lockedUntil: number }>();
+function botAuthLocked(chatId: number): number {
+  const e = botAuthFails.get(chatId);
+  return e && e.lockedUntil > Date.now() ? Math.ceil((e.lockedUntil - Date.now()) / 60000) : 0;
+}
+function botAuthFail(chatId: number, max = 5, lockMin = 15): boolean {
+  const e = botAuthFails.get(chatId) || { count: 0, lockedUntil: 0 };
+  e.count += 1;
+  if (e.count >= max) { e.lockedUntil = Date.now() + lockMin * 60000; e.count = 0; botAuthFails.set(chatId, e); return true; }
+  botAuthFails.set(chatId, e); return false;
+}
+const botOtpLastSent = new Map<string, number>();
+
+// [BOT-PARITY] تفصيل السعر كما في صفحة تأكيد الطلب بالموقع: السعر الأصلي، نوع ونسبة الخصم ومقداره، السعر النهائي
+function botPriceBreakdown(base: number, pct: number, isVip: boolean): string {
+  const f = (n: number) => `${(Math.round(n * 1000) / 1000).toFixed(3)}$`;
+  if (!(pct > 0)) return `💵 السعر الإجمالي: ${f(base)}`;
+  const final = base * (1 - pct / 100);
+  return [
+    `💵 السعر الأصلي: ${f(base)}`,
+    `💎 ${isVip ? "خصم VIP" : "خصمك"} (${+pct.toFixed(2)}%): -${f(base - final)}`,
+    `✅ السعر النهائي: ${f(final)}`,
+  ].join("\n");
+}
+
+// --- Process Bot Order ---
+// [BOT-PARITY] طلبات البوت تمر الآن عبر createOrderCore نفسه المستخدم في الموقع: حجز ذرّي للرصيد، الخصومات،
+// وضع القبول التلقائي (إرسال فوري للمزوّد)، تحويل أخطاء المزوّد لطلب معلّق، المخزون، العمولات، وإشعار الأدمن.
+let botOrderCore: ((userId: any, productId: any, quantity: any, extraData: any, source: "user" | "external_api" | "bot", req: any) => Promise<any>) | null = null;
+async function processBotOrder(chatId: number, user: any, product: any, _price: number, extraData: any, quantity: number = 1, _baseTotal?: number) {
+  try {
+    if (!botOrderCore) { userBot?.sendMessage(chatId, "⚠️ الخدمة قيد التشغيل، حاول بعد لحظات."); return; }
+    const botReq = { path: "/telegram-bot", method: "BOT", headers: { "user-agent": "telegram-bot" }, socket: {}, ip: "telegram-bot" } as any;
+    const r = await botOrderCore(user.id, product.id, quantity || 1, extraData || {}, "bot", botReq);
+    if (!r?.ok) {
+      userBot?.sendMessage(chatId, `❌ ${r?.error || "تعذّر إتمام الطلب، حاول مرة أخرى."}`);
+      return;
+    }
+    const b = r.body || {};
+    const priceTxt = Number(b.price || 0).toFixed(2);
+    let msg: string;
+    if (b.inventoryDelivered) {
+      msg = `✅ تمت عملية الشراء بنجاح!\nرقم الطلب: #${b.orderId}\nالمنتج: ${b.productName}\nالمبلغ المخصوم: ${priceTxt}$\n\n🎁 بيانات المنتج:\n${b.inventoryDelivered}`;
+    } else if (b.status === "completed") {
+      msg = `✅ تم تنفيذ طلبك!\nرقم الطلب: #${b.orderId}\nالمنتج: ${b.productName}\nالمبلغ المخصوم: ${priceTxt}$`;
+    } else if (b.pendingAdmin) {
+      msg = `⏳ تم استلام طلبك وهو قيد المراجعة.\nرقم الطلب: #${b.orderId}\nالمنتج: ${b.productName}\nالمبلغ المخصوم: ${priceTxt}$\n\nستصلك رسالة فور تنفيذه.`;
+    } else {
+      msg = `🚀 تم إرسال طلبك وهو قيد التنفيذ.\nرقم الطلب: #${b.orderId}\nالمنتج: ${b.productName}\nالمبلغ المخصوم: ${priceTxt}$\n\nستصلك رسالة فور اكتماله.`;
+    }
+    userBot?.sendMessage(chatId, msg);
   } catch (e) {
-    console.error(e);
+    console.error("[BOT ORDER]", e);
     userBot?.sendMessage(chatId, "❌ حدث خطأ أثناء معالجة الطلب.");
   }
 }
@@ -1937,7 +2250,7 @@ interface GatewayConfig {
   api_secret?: string; // decrypted, in-memory only (Binance only)
   is_active: boolean;
   max_age_minutes: number; // 0 = بلا حد زمني (يقبل أي عملية قديمة) — يُستخدم أيضاً كـ"مدة صلاحية الفاتورة بالدقائق" عندما verification_mode = 'invoices'
-  verification_mode: "transactions" | "invoices" | "webhook"; // متاح لكل البوابات عدا Binance
+  verification_mode: "transactions" | "invoices" | "webhook"; // جميع البوابات تدعم invoices عبر sybclint (Binance عبر payId)
 }
 
 // جزء المسار الذي يحدد نوع المحفظة في /v1/wallets/{type}/... لدى sybclint (apis-shamcash.com) —
@@ -2560,10 +2873,12 @@ async function getProviderForProduct(productId: number): ReturnType<typeof getPr
  */
 async function syncInventoryProductsAvailability(filter: { subcategory_id?: any; sub_sub_category_id?: any } = {}): Promise<void> {
   try {
-    let query = supabase.from("products").select("id, inventory_group_id, available").eq("store_type", "inventory").not("inventory_group_id", "is", null);
-    if (filter.subcategory_id) query = query.eq("subcategory_id", filter.subcategory_id);
-    if (filter.sub_sub_category_id) query = query.eq("sub_sub_category_id", filter.sub_sub_category_id);
-    const { data: invProducts } = await query;
+    const invProducts = await fetchAllRowsPaged((f, t) => {
+      let query: any = supabase.from("products").select("id, inventory_group_id, available").eq("store_type", "inventory").not("inventory_group_id", "is", null);
+      if (filter.subcategory_id) query = query.eq("subcategory_id", filter.subcategory_id);
+      if (filter.sub_sub_category_id) query = query.eq("sub_sub_category_id", filter.sub_sub_category_id);
+      return query.order("id", { ascending: true }).range(f, t);
+    });
     if (!invProducts || invProducts.length === 0) return;
 
     for (const p of invProducts) {
@@ -2811,6 +3126,18 @@ async function persistProviderOrderMethod(providerId: number, orderMethod: "GET"
   } catch (e: any) {
     console.warn(`[PROVIDER] فشل حفظ order_method للمزود #${providerId}:`, e.message);
   }
+}
+
+// [ORDER-FIX] تصنيف خطأ المزود عند إنشاء الطلب: أخطاء بيانات العميل (Player ID/الكمية) تُرفض فوراً ويُعاد
+// الرصيد، أما أي خطأ من جهة المزود (رصيد API غير كافٍ، صيانة، توكن، اتصال، رد غير مفهوم) فيُحوَّل الطلب إلى
+// "معلّق" بانتظار الأدمن مع حفظ السبب الدقيق — ولا يُعرض للعميل أي تفاصيل عن رصيدنا لدى المزود.
+function isCustomerInputProviderError(code: any, msg: any): boolean {
+  const c = Number(code);
+  if ([105, 106, 112, 113, 114].includes(c)) return true;
+  if (c) return false;
+  const m = String(msg || "");
+  if (/رصيد|balance|insufficient|fund|كاف|صيانة|maintenance|token|توكن|\bip\b|timeout|مهلة|network|اتصال|server|خادم|unavailable|غير متاح/i.test(m)) return false;
+  return /player|معرف|اللاعب|ايدي|آيدي|\bid\b|account|الحساب|invalid|غير صالح|غير صحيح|الكمية|quantity|\bqty\b/i.test(m);
 }
 
 async function providerCreateOrder(
@@ -3135,6 +3462,60 @@ async function megaApiGet(base_url: string, api_token: string, path: string): Pr
  * تحتاج شاشة "منتجات المزود" ولا منطق المزامنة (handleSync/handleSyncCategory) أي تعديل.
  * ap.paramKeys تحمل أسماء الحقول الحقيقية لدى المزوّد (مطلوبة عند إنشاء الطلب لاحقاً).
  */
+// ============ Canboso Buyer API ============
+async function canbosoFetch(base_url: string, buyer_key: string, path: string, init?: RequestInit): Promise<any> {
+  const url = `${base_url.replace(/\/$/, "")}${path}`;
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Authorization": `Bearer ${buyer_key}`,
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+  const text = await res.text();
+  try { return { httpStatus: res.status, ...JSON.parse(text) }; } catch { return { httpStatus: res.status, success: false, message: text }; }
+}
+
+async function canbosoGetProducts(base_url: string, buyer_key: string): Promise<any[]> {
+  const res = await canbosoFetch(base_url, buyer_key, "/api/v2/telegram-buyer/products");
+  const list = Array.isArray(res?.products) ? res.products : [];
+  return list.map((p: any) => {
+    const req = p?.purchaseRequirements || {};
+    const params: string[] = [];
+    if (req?.requiresEmail) params.push("Email");
+    if (Array.isArray(req?.accountFields)) req.accountFields.forEach((f: any) => params.push(String(f?.label || f?.name || "حساب")));
+    const qty = p?.availability || {};
+    return {
+      id: p.productId,
+      name: p.name,
+      price: p?.price?.amount ?? p?.price,
+      category_name: p?.productType || "",
+      available: p?.availability?.inStock !== false,
+      qty_values: { min: qty?.minQuantity ?? 1, max: qty?.maxQuantity ?? null },
+      params,
+      paramKeys: params.slice(),
+      image: p.image || p.imageUrl || "",
+      description: p.description || "",
+    };
+  });
+}
+
+async function canbosoGetProfile(base_url: string, buyer_key: string): Promise<any> {
+  const res = await canbosoFetch(base_url, buyer_key, "/api/v2/telegram-buyer/balance");
+  if (!res?.success) return { error: res?.message || "فشل جلب بيانات الحساب" };
+  return { email: `Canboso (${res.currency || ""})`, balance: Number(res.balance) || 0 };
+}
+
+async function canbosoCheckOrder(base_url: string, buyer_key: string, orderCode: string): Promise<any> {
+  const res = await canbosoFetch(base_url, buyer_key, "/api/v2/telegram-buyer/orders");
+  if (!res?.success || !Array.isArray(res?.orders)) return { status: "ERROR", data: [] };
+  const o = res.orders.find((x: any) => String(x.orderCode) === String(orderCode));
+  if (!o) return { status: "OK", data: [] };
+  return { status: "OK", data: [{ order_id: o.orderCode, status: o.status, price: o.payment?.amount, created_at: o.createdAt, replay_api: [] }] };
+}
+
 async function megaApiGetProducts(base_url: string, api_token: string): Promise<any[]> {
   const res = await megaApiGet(base_url, api_token, "/products");
   const list = res?.data?.products;
@@ -3862,6 +4243,11 @@ async function startServer() {
   // بخطأ 401 حتى لو كان توكن الأدمن صالحاً تماماً (يظهر للمستخدم كـ"انتهت صلاحية جلسة الأدمن").
   // الحل: استدعاء adminAuth صراحةً هنا قبل permGuard لضمان تعيين adminPayload/subAdminPermissions أولاً.
   app.use("/api/admin/products-all", adminAuth, permGuard("store"));
+  // [PHASE-2/3] صلاحيات مسارات القواعد والتوثيق (تُسجَّل هنا كي تُنفَّذ قبل المسارات نفسها)
+  app.use(["/api/admin/discount-rules", "/api/admin/discount-scope-tree", "/api/admin/discount-scope-search"], adminAuth, permGuard("rewards"));
+  app.use("/api/admin/products/bulk-profit", adminAuth, permGuard("store"));
+  app.use("/api/admin/identity", adminAuth, permGuard("users"));
+  app.use("/api/admin/agents", adminAuth, permGuard("users")); // [AGENTS]
   app.use(["/api/admin/api-tokens", "/api/admin/users/:id/api-token", "/api/admin/public-api-settings"], adminAuth, permGuard("settings_api"));
   // [SECURITY FIX -- تقرير الفحص الأمني، الجولة 4، القسم 1] نفس نمط الخلل تماماً: مسارات
   // /api/admin/providers/*، /api/admin/ahminix/*، و/api/admin/payment-gateways/* كانت جميعها
@@ -4180,6 +4566,22 @@ async function startServer() {
     return false;
   };
 
+  // [PERF] يحمّل صلاحيات التوكن مرة واحدة ثم يفحص كل منتج في الذاكرة (بدل عدة استعلامات لكل منتج —
+  // كان ذلك يُبطئ قائمة المنتجات جداً وقد ينهار مع آلاف المنتجات).
+  const getTokenAllowanceChecker = async (tokenId: number | string): Promise<(p: any) => boolean> => {
+    const { data: tokenRow } = await supabase.from("api_tokens").select("scope").eq("id", tokenId).maybeSingle();
+    if (tokenRow?.scope === "all") return () => true;
+    const prodRows = await fetchAllRowsPaged((f, t) => supabase.from("api_token_products").select("product_id").eq("token_id", tokenId).order("id").range(f, t));
+    const catRows = await fetchAllRowsPaged((f, t) => supabase.from("api_token_categories").select("category_type, category_id").eq("token_id", tokenId).order("id").range(f, t));
+    const prods = new Set(prodRows.map((r: any) => String(r.product_id)));
+    const cats = new Set(catRows.map((r: any) => `${r.category_type}:${r.category_id}`));
+    return (p: any) =>
+      prods.has(String(p.id)) ||
+      (!!p.sub_sub_category_id && cats.has(`sub_sub_category:${p.sub_sub_category_id}`)) ||
+      (!!p.subcategory_id && cats.has(`subcategory:${p.subcategory_id}`)) ||
+      (!!p?.subcategories?.category_id && cats.has(`category:${p.subcategories.category_id}`));
+  };
+
   // ═══ إعدادات الـ API العامة (Public API Settings) ═══
   // كل الإعدادات تُخزَّن في جدول settings العام (key/value) بنفس نمط باقي الإعدادات في المشروع
   const PUBLIC_API_SETTINGS_KEYS = [
@@ -4207,21 +4609,36 @@ async function startServer() {
     return Number.isFinite(v) && v > 0 && v < 100 ? v : 0;
   };
 
-  // النسبة الفعلية لتوكن معيّن: نسبة التوكن المخصصة إن وُجدت، وإلا النسبة العامة لإعدادات الـ API
-  const getEffectiveApiDiscountPercent = async (tokenId: number | string | null | undefined): Promise<number> => {
-    const globalPercent = await getPublicApiDiscountPercent();
-    if (tokenId == null) return globalPercent;
-    try {
-      const { data: tokenRow, error } = await supabase
-        .from("api_tokens").select("custom_discount_percent").eq("id", tokenId).maybeSingle();
-      if (error) return globalPercent; // العمود قد لا يكون موجوداً بعد في قاعدة البيانات
-      if (tokenRow && tokenRow.custom_discount_percent !== null && tokenRow.custom_discount_percent !== undefined) {
-        const custom = Number(tokenRow.custom_discount_percent);
-        if (Number.isFinite(custom) && custom >= 0 && custom < 100) return custom;
+  // [PHASE-2+] خصم الـ API لكل منتج: قواعد المستخدم صاحب التوكن (api_user) تتفوّق إن انطبقت قاعدة منها على المنتج،
+  // وإلا قواعد api_global — القاعدة الأدق فقط، مع حماية التكلفة. (النسبة المسطّحة القديمة للتوكن تبقى احتياطاً للتوافق.)
+  const getApiDiscountResolver = async (tokenId: number | string | null | undefined): Promise<(product: any) => number> => {
+    let custom: number | null = null;
+    let userRules: any[] = [];
+    if (tokenId != null) {
+      try {
+        const { data: tokenRow, error } = await supabase
+          .from("api_tokens").select("user_id, custom_discount_percent").eq("id", tokenId).maybeSingle();
+        if (!error && tokenRow) {
+          if (tokenRow.user_id != null) userRules = await loadDiscountRules(supabase, "api_user", tokenRow.user_id);
+          if (tokenRow.custom_discount_percent !== null && tokenRow.custom_discount_percent !== undefined) {
+            const c = Number(tokenRow.custom_discount_percent);
+            if (Number.isFinite(c) && c >= 0 && c < 100) custom = c;
+          }
+        }
+      } catch { /* تجاهل */ }
+    }
+    const globalRules = await loadDiscountRules(supabase, "api_global", null);
+    return (product: any) => {
+      if (pickMostSpecificRule(userRules, product)) return resolveDiscountPercent(userRules, product).percent;
+      if (custom !== null) {
+        const cap = maxDiscountPercentForCost(product);
+        return cap !== null && custom > cap ? cap : custom;
       }
-    } catch { /* تجاهل والعودة للنسبة العامة */ }
-    return globalPercent;
+      return resolveDiscountPercent(globalRules, product).percent;
+    };
   };
+  const getApiDiscountPercentForProduct = async (tokenId: number | string | null | undefined, product: any): Promise<number> =>
+    (await getApiDiscountResolver(tokenId))(product);
 
   // ── Rate Limiting قابل للتعديل من لوحة التحكم لكل توكن API ──
   const clientApiRateStore = new Map<string, { count: number; resetAt: number }>();
@@ -4351,18 +4768,22 @@ async function startServer() {
   app.get("/api/subcategories/:id/products", async (req, res) => {
     try {
       await syncInventoryProductsAvailability({ subcategory_id: req.params.id });
-      let { data, error } = await supabase
-        .from("products")
-        .select("*")
-        .eq("subcategory_id", req.params.id)
-        .order("order_index", { ascending: true })
-        .order("id", { ascending: true });
-      // عمود order_index قد لا يكون موجوداً بعد — أعد المحاولة بترتيب ثابت بالـ id لتفادي ترتيب عشوائي
-      if (error && (error as any).code === "42703") {
-        const fallback = await supabase.from("products").select("*").eq("subcategory_id", req.params.id).order("id", { ascending: true });
-        data = fallback.data; error = fallback.error;
+      // [FIX-PAGINATION] راجع fetchAllRowsPaged — بدون هذا، أي قسم فرعي بأكثر من 1000
+      // منتج يفقد كل منتج بعد الصف الألف بصمت (حدّ PostgREST الافتراضي).
+      let data: any[];
+      try {
+        data = await fetchAllRowsPaged((from, to) =>
+          supabase.from("products").select("*").eq("subcategory_id", req.params.id)
+            .order("order_index", { ascending: true }).order("id", { ascending: true }).range(from, to)
+        );
+      } catch (error: any) {
+        if (error?.code !== "42703") throw error;
+        // عمود order_index قد لا يكون موجوداً بعد — أعد المحاولة بترتيب ثابت بالـ id لتفادي ترتيب عشوائي
+        data = await fetchAllRowsPaged((from, to) =>
+          supabase.from("products").select("*").eq("subcategory_id", req.params.id)
+            .order("id", { ascending: true }).range(from, to)
+        );
       }
-      if (error) throw error;
       res.json(Array.isArray(data) ? data : []);
     } catch (e: any) {
       safeError(res, e, undefined, req);
@@ -4372,17 +4793,21 @@ async function startServer() {
   // منتجات مرتبطة مباشرة بقسم رئيسي (بدون قسم فرعي) — نفس نظام الترتيب وعدد الأعمدة
   app.get("/api/categories/:id/products", async (req, res) => {
     try {
-      let { data, error } = await supabase
-        .from("products")
-        .select("*")
-        .eq("category_id", req.params.id)
-        .order("order_index", { ascending: true })
-        .order("id", { ascending: true });
-      if (error && (error as any).code === "42703") {
-        const fallback = await supabase.from("products").select("*").eq("category_id", req.params.id).order("id", { ascending: true });
-        data = fallback.data; error = fallback.error;
+      // [FIX-PAGINATION] راجع fetchAllRowsPaged — قسم رئيسي بأكثر من 1000 منتج مرتبط به
+      // مباشرة كان يفقد كل منتج بعد الصف الألف بصمت.
+      let data: any[];
+      try {
+        data = await fetchAllRowsPaged((from, to) =>
+          supabase.from("products").select("*").eq("category_id", req.params.id)
+            .order("order_index", { ascending: true }).order("id", { ascending: true }).range(from, to)
+        );
+      } catch (error: any) {
+        if (error?.code !== "42703") throw error;
+        data = await fetchAllRowsPaged((from, to) =>
+          supabase.from("products").select("*").eq("category_id", req.params.id)
+            .order("id", { ascending: true }).range(from, to)
+        );
       }
-      if (error) throw error;
       res.json(Array.isArray(data) ? data : []);
     } catch (e: any) {
       safeError(res, e, undefined, req);
@@ -4394,21 +4819,25 @@ async function startServer() {
     try {
       const { subId, catId, all } = req.query as any;
       await syncInventoryProductsAvailability(subId ? { subcategory_id: subId } : {});
-      let query = supabase.from("products").select("*, subcategories(name, categories(name)), categories(name)");
-      if (subId) query = query.eq("subcategory_id", subId);
-      else if (catId) query = query.eq("category_id", catId);
-      else if (!all) query = query.eq("available", true);
-      let { data, error } = await query.order("order_index", { ascending: true }).order("id", { ascending: true });
-      // عمود order_index قد لا يكون موجوداً بعد — أعد المحاولة بترتيب ثابت بالـ id بدل ترتيب عشوائي/متغير
-      if (error && (error as any).code === "42703") {
-        let fq = supabase.from("products").select("*, subcategories(name, categories(name)), categories(name)");
-        if (subId) fq = fq.eq("subcategory_id", subId);
-        else if (catId) fq = fq.eq("category_id", catId);
-        else if (!all) fq = fq.eq("available", true);
-        const fallback = await fq.order("id", { ascending: true });
-        data = fallback.data; error = fallback.error;
+      // [FIX-PAGINATION] راجع fetchAllRowsPaged — بلا هذا الجلب المُصفّح، أي فلتر (قسم/قسم
+      // فرعي/الكل) يرجع أكثر من 1000 منتج كان يفقد الباقي بصمت (حدّ PostgREST الافتراضي).
+      const buildBase = () => {
+        let q = supabase.from("products").select("*, subcategories(name, categories(name)), categories(name)");
+        if (subId) q = q.eq("subcategory_id", subId);
+        else if (catId) q = q.eq("category_id", catId);
+        else if (!all) q = q.eq("available", true);
+        return q;
+      };
+      let data: any[];
+      try {
+        data = await fetchAllRowsPaged((from, to) =>
+          buildBase().order("order_index", { ascending: true }).order("id", { ascending: true }).range(from, to)
+        );
+      } catch (error: any) {
+        if (error?.code !== "42703") throw error;
+        // عمود order_index قد لا يكون موجوداً بعد — أعد المحاولة بترتيب ثابت بالـ id بدل ترتيب عشوائي/متغير
+        data = await fetchAllRowsPaged((from, to) => buildBase().order("id", { ascending: true }).range(from, to));
       }
-      if (error) throw error;
       const list = Array.isArray(data) ? data : [];
       // عند تعطيل مزوّد التحقق من الاسم من لوحة التحكم، نُخفي زر التحقق فوراً عن كل
       // المنتجات المرتبطة به دون المساس بإعداد name_verification_game/region المحفوظ بالمنتج،
@@ -4478,24 +4907,47 @@ async function startServer() {
       // المتجر" وشاشة "إعادة الترتيب" يختلف عن الترتيب الذي حفظه الأدمن فعلياً (وعن
       // ترتيب الواجهة التي كانت تعرضه بشكل صحيح). التوحيد على order_index ASC ثم id ASC
       // في كل مكان يضمن ثبات الترتيب المعروض في كل الشاشات بدون تغيّر تلقائي من نفسه.
-      let { data, error } = await supabase
-        .from("products")
-        .select("*, subcategories(name, category_id, categories(name))")
-        .order("order_index", { ascending: true })
-        .order("id", { ascending: true });
+      //
+      // [FIX-PAGINATION] راجع تعريف fetchAllRowsPaged أعلى الملف — بلا هذا الجلب
+      // المُصفّح، أي قسم/قسم فرعي تقع منتجاته بعد الصف الألف يظهر فارغاً في "عناصر
+      // المتجر" رغم وجود منتجاته فعلياً بقاعدة البيانات، وهذا بالضبط ما لاحظه صاحب
+      // المتجر بعد تجاوزه 10,000 منتج.
+      // [PERF] فلاتر اختيارية (id / category_id / subcategory_id / sub_sub_category_id / direct=1) كي تجلب
+      // لوحة "عناصر المتجر" منتجات القسم المفتوح فقط بدل كل المنتجات (آلاف الصفوف) عند كل نقرة.
+      // direct=1: مع category_id => منتجات القسم المباشرة (بلا قسم فرعي)، ومع subcategory_id => بلا فرع فرعي.
+      const qf = req.query as any;
+      const fid = (v: any) => (isValidId(v) ? v : null);
+      const fId = fid(qf.id), fCat = fid(qf.category_id), fSub = fid(qf.subcategory_id), fSubSub = fid(qf.sub_sub_category_id);
+      const fDirect = qf.direct === "1" || qf.direct === "true";
+      const fetchAllProducts = (withOrderIndex: boolean) =>
+        fetchAllRowsPaged((from, to) => {
+          let q: any = supabase
+            .from("products")
+            .select("*, subcategories(name, category_id, categories(name))")
+            .range(from, to);
+          if (fId) q = q.eq("id", fId);
+          if (fSubSub) q = q.eq("sub_sub_category_id", fSubSub);
+          if (fSub) { q = q.eq("subcategory_id", fSub); if (fDirect) q = q.is("sub_sub_category_id", null); }
+          if (fCat && !fSub) { q = q.eq("category_id", fCat); if (fDirect) q = q.is("subcategory_id", null); }
+          q = withOrderIndex
+            ? q.order("order_index", { ascending: true }).order("id", { ascending: true })
+            : q.order("id", { ascending: true });
+          return q;
+        });
 
-      // عمود order_index غير موجود في قاعدة البيانات الحالية — أعد المحاولة
-      // بدون الترتيب به حتى لا تنهار الصفحة قبل تطبيق ترحيل قاعدة البيانات.
-      if (error && (error as any).code === "42703") {
-        const fallback = await supabase
-          .from("products")
-          .select("*, subcategories(name, category_id, categories(name))")
-          .order("id", { ascending: true });
-        data = fallback.data;
-        error = fallback.error;
+      let data: any[];
+      try {
+        data = await fetchAllProducts(true);
+      } catch (error: any) {
+        // عمود order_index غير موجود في قاعدة البيانات الحالية — أعد المحاولة
+        // بدون الترتيب به حتى لا تنهار الصفحة قبل تطبيق ترحيل قاعدة البيانات.
+        if (error?.code === "42703") {
+          data = await fetchAllProducts(false);
+        } else {
+          throw error;
+        }
       }
 
-      if (error) throw error;
       res.json(Array.isArray(data) ? data : []);
     } catch (e: any) {
       safeError(res, e, undefined, req);
@@ -4949,11 +5401,9 @@ async function startServer() {
       const { discount_percent, rate_limit_max, rate_limit_window_sec, webhook_url, default_scope } = req.body || {};
       const rows: { key: string; value: string }[] = [];
 
-      if (discount_percent !== undefined) {
-        const v = Number(discount_percent);
-        if (!Number.isFinite(v) || v < 0 || v >= 100) return res.status(400).json({ error: "نسبة الخصم غير صحيحة (0-99)" });
-        rows.push({ key: "public_api_discount_percent", value: String(v) });
-      }
+      // [PHASE-2] خصم الـ API صار قواعد (discount_rules / owner=api_global) تُدار عبر /api/admin/discount-rules؛
+      // لذلك يُتجاهل discount_percent هنا حتى لا يُنشئ تعارضاً مع القواعد.
+      void discount_percent;
       if (rate_limit_max !== undefined) {
         const v = parseInt(rate_limit_max);
         if (!Number.isInteger(v) || v < 1) return res.status(400).json({ error: "الحد الأقصى للطلبات غير صحيح" });
@@ -5118,18 +5568,15 @@ async function startServer() {
   app.get("/api/sub-sub-categories/:id/products", async (req, res) => {
     try {
       await syncInventoryProductsAvailability({ sub_sub_category_id: req.params.id });
-      let { data, error } = await supabase
-        .from("products")
-        .select("*")
-        .eq("sub_sub_category_id", req.params.id)
-        .order("order_index", { ascending: true })
-        .order("id", { ascending: true });
-      // عمود order_index قد لا يكون موجوداً بعد — أعد المحاولة بترتيب ثابت بالـ id لتفادي ترتيب عشوائي
-      if (error && (error as any).code === "42703") {
-        const fallback = await supabase.from("products").select("*").eq("sub_sub_category_id", req.params.id).order("id", { ascending: true });
-        data = fallback.data; error = fallback.error;
+      // [FIX-PAGINATION] جلب مُصفّح (حدّ 1000 صف)
+      let data: any[];
+      try {
+        data = await fetchAllRowsPaged((f, t) => supabase.from("products").select("*").eq("sub_sub_category_id", req.params.id)
+          .order("order_index", { ascending: true }).order("id", { ascending: true }).range(f, t));
+      } catch (err: any) {
+        if (err?.code !== "42703") throw err;
+        data = await fetchAllRowsPaged((f, t) => supabase.from("products").select("*").eq("sub_sub_category_id", req.params.id).order("id", { ascending: true }).range(f, t));
       }
-      if (error) throw error;
       res.json(Array.isArray(data) ? data : []);
     } catch (e: any) {
       safeError(res, e, undefined, req);
@@ -6287,20 +6734,39 @@ async function startServer() {
     | { ok: true; body: Record<string, any> }
     | { ok: false; statusCode: number; error: string; details?: any };
 
+  // --- نظام الرتب: نسبة خصم رتبة المستخدم (0 إن لم تكن للرتبة خصم أو لم يكن المنتج ضمن
+  //     الأقسام/الأقسام الفرعية التي حددها الأدمن لهذه الرتبة في rank_categories) ---
+  async function getRankDiscountPercent(rankId: any, product: any): Promise<number> {
+    if (rankId === null || rankId === undefined) return 0;
+    try {
+      const { data } = await supabase.from("ranks").select("has_discount, is_active").eq("id", rankId).maybeSingle();
+      if (!data || !data.is_active || !data.has_discount) return 0;
+      // [PHASE-2] محرك القواعد: القاعدة الأدق للمنتج فقط (منتج > فرع فرعي > فرعي > رئيسي > الكل) + حماية التكلفة
+      const rules = await loadDiscountRules(supabase, "rank", rankId);
+      return resolveDiscountPercent(rules, product).percent;
+    } catch { return 0; }
+  }
+
+  // [BOT-PARITY] createOrderCore — نسخة مطابقة حرفياً لمنطق الموقع (wknd-user) باستثناء الإشعار المباشر
+  // لبوت الأدمن. يستخدمها: نسخة مسار الطلب هنا، الـ API الخارجي، وبوت المستخدمين (source="bot").
   async function createOrderCore(
     userId: number | string,
     productId: number | string,
     quantity: any,
     extraData: any,
-    source: "user" | "external_api",
+    source: "user" | "external_api" | "bot",
     req: any
   ): Promise<CreateOrderResult> {
+    // [SEC-FIX] CWE-460 خصم بلا إرجاع: يُضبط true فوراً بعد نجاح حجز الرصيد، ويُفحص
+    // في الـ catch الخارجي لإرجاع الرصيد تلقائياً إن انهارت أي خطوة لاحقة باستثناء غير متوقع.
+    let balanceReserved = false;
+    let total = 0;
     try {
       if (!isValidId(productId)) return { ok: false, statusCode: 400, error: "معرف المنتج غير صحيح" };
 
       const { data: user, error: uErr } = await supabase.from("users").select("*").eq("id", userId).single();
       if (uErr) throw uErr;
-      const { data: product, error: pErr } = await supabase.from("products").select("*").eq("id", productId).single();
+      const { data: product, error: pErr } = await supabase.from("products").select("*, subcategories(category_id)").eq("id", productId).single();
       if (pErr) throw pErr;
       if (!product) return { ok: false, statusCode: 404, error: "غير موجود" };
 
@@ -6372,16 +6838,20 @@ async function startServer() {
       } else {
         unitPrice = rawPrice;
       }
-      // [SECURITY FIX] نستخدم الكمية المُتحقَّق منها (safeQty) لا القيمة الخام (quantity) —
-      // القيمة الخام قد تكون كسرية (مثال: 5.9) فتُمرَّر لحساب السعر بينما فحوصات الحدود
-      // (productMinQty/productMaxQty) طُبِّقت على safeQty فقط، ما يفتح ثغرة تلاعب بسيطة
-      // بين الكمية المفوترة والكمية المرسلة فعلياً للمزود/المخزون.
-      let total = unitPrice * safeQty;
+      total = unitPrice * safeQty;
 
       const { data: stats } = await supabase.from("user_stats").select("*").eq("user_id", userId).single();
-      const { data: vipDiscountSetting } = await supabase.from("settings").select("value").eq("key", "vip_discount").single();
-      const vipDiscountRate = vipDiscountSetting ? parseFloat(vipDiscountSetting.value) || 5 : 5;
-      let discountPercent = user.is_vip ? vipDiscountRate : 0;
+      // [PHASE-2] خصم VIP من محرك القواعد (قاعدة لكل قسم/قسم فرعي/فرع فرعي/منتج أو كل المنتجات).
+      // طريقة الدمج مع باقي الخصومات لم تتغير: يُؤخذ الأعلى بين (VIP، الرتبة، مدى الحياة، المؤقت، لمنتج واحد، API).
+      const vipRules = user.is_vip ? await loadDiscountRules(supabase, "vip", null) : [];
+      let discountPercent = user.is_vip ? resolveDiscountPercent(vipRules, product).percent : 0;
+
+      // خصم رتبة المستخدم (نظام الرتب) — يُطبَّق على المشتريات ويُؤخذ الأعلى بين الخصومات
+      const rankDiscount = await getRankDiscountPercent((user as any).rank_id, product);
+      if (rankDiscount > 0) discountPercent = Math.max(discountPercent, rankDiscount);
+      // [USER-RULES] قواعد خصم المتجر الخاصة بهذا المستخدم (من صفحة المستخدم) — الأعلى بين مصادر الخصم
+      const userStorePct = resolveDiscountPercent(await loadDiscountRules(supabase, "user", userId), product).percent;
+      if (userStorePct > 0) discountPercent = Math.max(discountPercent, userStorePct);
 
       if (stats) {
         // خصم مدى الحياة (الهدف 6: 3%، الهدف 7: 5%)
@@ -6399,23 +6869,37 @@ async function startServer() {
 
       // نسبة خصم على طلبات الـ API الخارجية — تُطبَّق نسبة التوكن المخصصة إن وُجدت، وإلا النسبة العامة لإعدادات الـ API
       if (source === "external_api") {
-        let apiDiscountPercent = await getPublicApiDiscountPercent();
-        const reqTokenId = (req as any)?.apiTokenId;
-        if (reqTokenId != null) {
-          try {
-            const { data: tokenRow, error: tokenErr } = await supabase
-              .from("api_tokens").select("custom_discount_percent").eq("id", reqTokenId).maybeSingle();
-            if (!tokenErr && tokenRow && tokenRow.custom_discount_percent !== null && tokenRow.custom_discount_percent !== undefined) {
-              const custom = Number(tokenRow.custom_discount_percent);
-              if (Number.isFinite(custom) && custom >= 0 && custom < 100) apiDiscountPercent = custom;
-            }
-          } catch { /* العمود قد لا يكون موجوداً بعد — نستخدم النسبة العامة */ }
-        }
+        // [PHASE-2] خصم الـ API: نسبة التوكن المخصصة (إن وُجدت) تتفوق، وإلا قواعد api_global (الأدق للمنتج)
+        const apiDiscountPercent = await getApiDiscountPercentForProduct((req as any)?.apiTokenId, product);
         if (apiDiscountPercent > 0) discountPercent = Math.max(discountPercent, apiDiscountPercent);
       }
 
       if (discountPercent > 0) total *= (1 - discountPercent / 100);
       if (user.balance < total) return { ok: false, statusCode: 400, error: "الرصيد غير كافٍ" };
+
+      // [SEC-FIX] Race Condition (CWE-362 / TOCTOU): كان الرصيد يُخصم لاحقاً عبر
+      // "update({ balance: user.balance - total })" بالاعتماد على قيمة user.balance المقروءة
+      // في بداية الدالة — بين تلك القراءة وتنفيذ الخصم توجد استدعاءات شبكة/DB متعددة (فحص
+      // المخزون، إنشاء الطلب لدى المزود الخارجي...) وهي نافذة كافية لتنفيذ طلبات متزامنة
+      // (منتجات/كميات مختلفة تتفادى فحص isDuplicateOrder) تقرأ جميعها نفس الرصيد القديم وتمرّ
+      // من فحص "الرصيد كافٍ" أعلاه، فيُسمح بشراء ما يفوق الرصيد الفعلي (Double-Spend).
+      // الإصلاح: نحجز المبلغ فوراً وبشكل ذرّي عبر دالة قاعدة بيانات واحدة تتحقق وتخصم في نفس
+      // العملية (راجع migrations/001_atomic_balance_deduction.sql). إن فشل الحجز، لا شيء
+      // تغيّر بعد (لم يُنشأ طلب بعد ولم يُطلب من أي مزود خارجي) فنرفض الطلب بأمان.
+      const { data: reserveRows, error: reserveErr } = await supabase.rpc("deduct_balance_if_sufficient", {
+        p_user_id: userId,
+        p_amount: total,
+      });
+      const reserved = Array.isArray(reserveRows) ? reserveRows[0] : reserveRows;
+      if (reserveErr || !reserved?.success) {
+        return { ok: false, statusCode: 409, error: "الرصيد غير كافٍ" };
+      }
+      balanceReserved = true; // [SEC-FIX] من هذه اللحظة أي استثناء غير متوقع يجب أن يُرجع هذا المبلغ
+      // دالة مساعدة لاسترجاع المبلغ المحجوز إن فشلت خطوة لاحقة بعد الحجز (تعويض/Compensation)
+      const refundReservedBalance = async () => {
+        try { await supabase.rpc("increment_balance", { user_id_param: userId, amount_param: total }); }
+        catch (e) { console.error(`[ORDER] فشل استرجاع رصيد محجوز لمستخدم ${userId} بقيمة ${total}`, e); }
+      };
 
       // =================== CHECK ORDER MODE (AUTO vs MANUAL) ===================
       // نقرأ وضع معالجة الطلبات من الإعدادات
@@ -6460,77 +6944,111 @@ async function startServer() {
         }
 
         ahminixOrderUuid = generateUUIDv4();
-        // [SECURITY FIX] استخدام safeQty الموثوقة بدل إعادة تفسير quantity الخام هنا
         // بعض المزودين (مثل طرطوسي) لديهم منتجات specificPackage حيث يجب أن تطابق qty
         // قيمة محددة بالضبط (قد تكون كسرية مثل 1.92)، لذا نرسل safeQty كما هو دون أي تقريب إضافي.
         const qty = safeQty;
 
-        if (provider.provider_type === "megaapi") {
-          // [MEGAAPI] عقد مختلف جذرياً — دالة ومسار معزولان تماماً عن المزود القياسي
-          const megaOrderFields = buildMegaApiOrderFields(product, { ...extraData, playerId });
-          console.log(`[PROVIDER:${provider.name}] (megaapi) Creating order: ext_id=${product.external_id}, qty=${qty}, fields=${JSON.stringify(megaOrderFields)}, uuid=${ahminixOrderUuid}`);
+        const providerExtraParams = buildProviderExtraParams(product, extraData);
+        console.log(`[PROVIDER:${provider.name}] Creating order: ext_id=${product.external_id}, qty=${qty}, playerId="${playerId}", type=${provider.provider_type}, extraParams=${JSON.stringify(providerExtraParams)}, uuid=${ahminixOrderUuid}`);
 
+        if (provider.provider_type === "canboso") {
+          const extraFields: Record<string, any> = {};
+          if (extraData?.customer_email || extraData?.email) extraFields.customer_email = extraData.customer_email || extraData.email;
+          if (playerId && playerId.trim()) extraFields.customer_accounts = [playerId.trim()];
+          else if (Array.isArray(extraData?.customer_accounts)) extraFields.customer_accounts = extraData.customer_accounts;
+          if (extraData?.slot_months) extraFields.slot_months = Number(extraData.slot_months);
+          const cbRes = await canbosoCreateOrder(provider.base_url, provider.api_token, String(product.external_id).trim(), qty, extraFields);
+          const isCbSuccess = cbRes?.success === true && cbRes?.order?.orderCode;
+          if (!isCbSuccess) {
+            const errMsg = cbRes?.message || "فشل الطلب لدى المورد";
+            console.error(`[PROVIDER:${provider.name}] (canboso) Order failed:`, JSON.stringify(cbRes));
+            if (isCustomerInputProviderError(0, errMsg)) {
+              await refundReservedBalance();
+              return { ok: false, statusCode: 400, error: `فشل الطلب: ${errMsg}`, details: cbRes };
+            }
+            providerOrderFailed = true;
+            providerFailReason = errMsg;
+          }
+          if (!providerOrderFailed) {
+            ahminixOrderId = String(cbRes.order.orderCode);
+            ahminixOrderStatus = cbRes.order.status || "processing";
+            ahminixReplayApi = Array.isArray(cbRes?.delivery?.codes) ? cbRes.delivery.codes : [];
+          }
+        } else if (provider.provider_type === "megaapi") {
+          const megaFields = buildMegaApiOrderFields(product, { ...extraData, playerId });
           const megaRes = await megaApiCreateOrder(
-            provider.base_url, provider.api_token, String(product.external_id).trim(), qty, megaOrderFields, ahminixOrderUuid
+            provider.base_url,
+            provider.api_token,
+            String(product.external_id).trim(),
+            qty,
+            megaFields,
+            ahminixOrderUuid
           );
-
-          if (!megaRes || megaRes.error === true) {
+          // طلب مكرر (نفس UUID): error=true لكن data.order_number موجود — نعامله كنجاح
+          const isMegaDuplicate = (megaRes?.error === true || megaRes?.err === true) && !!megaRes?.data?.order_number;
+          const isMegaError = !megaRes || ((megaRes.error === true || megaRes.err === true) && !megaRes?.data?.order_number);
+          if (isMegaError) {
             const errMsg = megaRes?.message || "فشل الطلب لدى المورد";
             console.error(`[PROVIDER:${provider.name}] (megaapi) Order failed:`, JSON.stringify(megaRes));
-            return { ok: false, statusCode: 400, error: `فشل الطلب: ${errMsg}`, details: megaRes };
+            if (isCustomerInputProviderError(0, errMsg)) {
+              await refundReservedBalance();
+              return { ok: false, statusCode: 400, error: `فشل الطلب: ${errMsg}`, details: megaRes };
+            }
+            providerOrderFailed = true;
+            providerFailReason = errMsg;
+          }
+          if (!providerOrderFailed) {
+          if (isMegaDuplicate) {
+            console.warn(`[PROVIDER:${provider.name}] (megaapi) Duplicate order UUID=${ahminixOrderUuid} — treating as success`);
           }
           ahminixOrderId     = String(megaRes.data?.order_number || ahminixOrderUuid);
           ahminixOrderStatus = megaRes.data?.status || "processing";
-          ahminixReplayApi   = []; // Fast API لا تُرجع أكواد التفعيل عند الإنشاء — تصل لاحقاً عبر فحص الحالة
+          ahminixReplayApi   = [];
           console.log(`[PROVIDER:${provider.name}] (megaapi) Order created: id=${ahminixOrderId}, uuid=${ahminixOrderUuid}, status=${ahminixOrderStatus}`);
-        } else {
-        const providerExtraParams = buildProviderExtraParams(product, extraData);
-        console.log(`[PROVIDER:${provider.name}] Creating order: ext_id=${product.external_id}, qty=${qty}, playerId="${playerId}", extraParams=${JSON.stringify(providerExtraParams)}, uuid=${ahminixOrderUuid}`);
-
-        const ahminixRes = await providerCreateOrder(
-          provider.base_url,
-          provider.api_token,
-          String(product.external_id).trim(),
-          qty,
-          playerId,
-          ahminixOrderUuid,
-          providerExtraParams,
-          provider.order_method || "POST",
-          provider.id
-        );
-
-        if (!ahminixRes || ahminixRes.status !== "OK") {
-          const errorCodes: Record<number, string> = {
-            120: "رمز API مطلوب",
-            121: "خطأ في رمز API — تحقق من توكن المزود في لوحة التحكم",
-            122: "غير مسموح باستخدام API",
-            123: "عنوان IP غير مسموح به",
-            130: "الموقع قيد الصيانة",
-            100: "رصيد API غير كافٍ",
-            105: "الكمية غير متوفرة",
-            106: "الكمية غير مسموح بها",
-            112: "الكمية صغيرة جداً",
-            113: "الكمية كبيرة جداً",
-            114: "معلمة غير صالحة - تحقق من بيانات اللاعب أو الـ Player ID",
-            500: "خطأ غير معروف"
-          };
-          const code = ahminixRes?.code || ahminixRes?.error_code;
-          const errMsg = (code && errorCodes[code]) || ahminixRes?.message || ahminixRes?.error || "فشل الطلب لدى المورد";
-          console.error(`[PROVIDER:${provider.name}] Order failed:`, JSON.stringify(ahminixRes));
-
-          if (code === 100) {
-            // رصيد API غير كافٍ: لا نُفشل الطلب، بل نحوّله لطلب معلّق ينتظر موافقة الإدارة يدوياً
-            providerOrderFailed = true;
-            providerFailReason = errMsg;
-          } else {
-            return { ok: false, statusCode: 400, error: `فشل الطلب: ${errMsg}`, details: ahminixRes };
           }
         } else {
-          ahminixOrderId   = String(ahminixRes.data?.order_id || ahminixOrderUuid);
-          ahminixOrderStatus = ahminixRes.data?.status || "processing";
-          ahminixReplayApi = normalizeReplayApi(ahminixRes.data?.replay_api);
-          console.log(`[PROVIDER:${provider.name}] Order created: id=${ahminixOrderId}, uuid=${ahminixOrderUuid}, status=${ahminixOrderStatus}, replay=${ahminixReplayApi.length}`);
-        }
+          const ahminixRes = await providerCreateOrder(
+            provider.base_url,
+            provider.api_token,
+            String(product.external_id).trim(),
+            qty,
+            playerId,
+            ahminixOrderUuid,
+            providerExtraParams,
+            provider.order_method || "POST",
+            provider.id
+          );
+          if (!ahminixRes || ahminixRes.status !== "OK") {
+            const errorCodes: Record<number, string> = {
+              120: "رمز API مطلوب",
+              121: "خطأ في رمز API — تحقق من توكن المزود في لوحة التحكم",
+              122: "غير مسموح باستخدام API",
+              123: "عنوان IP غير مسموح به",
+              130: "الموقع قيد الصيانة",
+              100: "رصيد API غير كافٍ",
+              105: "الكمية غير متوفرة",
+              106: "الكمية غير مسموح بها",
+              112: "الكمية صغيرة جداً",
+              113: "الكمية كبيرة جداً",
+              114: "معلمة غير صالحة - تحقق من بيانات اللاعب أو الـ Player ID",
+              500: "خطأ غير معروف"
+            };
+            const code = ahminixRes?.code || ahminixRes?.error_code;
+            const errMsg = (code && errorCodes[code]) || ahminixRes?.message || ahminixRes?.error || "فشل الطلب لدى المورد";
+            console.error(`[PROVIDER:${provider.name}] Order failed:`, JSON.stringify(ahminixRes));
+            if (!isCustomerInputProviderError(code, errMsg)) {
+              providerOrderFailed = true;
+              providerFailReason = errMsg;
+            } else {
+              await refundReservedBalance();
+              return { ok: false, statusCode: 400, error: `فشل الطلب: ${errMsg}`, details: ahminixRes };
+            }
+          } else {
+            ahminixOrderId   = String(ahminixRes.data?.order_id || ahminixOrderUuid);
+            ahminixOrderStatus = ahminixRes.data?.status || "processing";
+            ahminixReplayApi = normalizeReplayApi(ahminixRes.data?.replay_api);
+            console.log(`[PROVIDER:${provider.name}] Order created: id=${ahminixOrderId}, uuid=${ahminixOrderUuid}, status=${ahminixOrderStatus}, replay=${ahminixReplayApi.length}`);
+          }
         }
       }
       // ====================================================================
@@ -6541,7 +7059,7 @@ async function startServer() {
         // فشل الطلب لدى المزود (مثلاً رصيد API غير كافٍ) — نحوّله لمعلّق بانتظار موافقة الإدارة يدوياً بدل رفضه
         initialStatus = 'pending_admin';
       } else if (hasExternalId && orderMode === 'auto') {
-        initialStatus = normalizeOrderStatus(ahminixOrderStatus) === 'completed' ? 'completed' : 'processing';
+        initialStatus = ahminixOrderStatus === 'accept' ? 'completed' : 'processing';
       } else if (hasExternalId && orderMode === 'manual') {
         initialStatus = 'pending_admin';
       } else if (product.store_type === 'external_api') {
@@ -6554,6 +7072,7 @@ async function startServer() {
 
       if (product.store_type === 'inventory') {
         if (!product.inventory_group_id) {
+          await refundReservedBalance();
           return { ok: false, statusCode: 400, error: "هذا المنتج غير مرتبط بمخزون. تواصل مع الدعم." };
         }
         const { count: availableCount } = await supabase
@@ -6563,15 +7082,14 @@ async function startServer() {
           .eq("status", "available");
         if (!availableCount || availableCount < 1) {
           await supabase.from("products").update({ available: false }).eq("id", productId);
+          await refundReservedBalance();
           return { ok: false, statusCode: 400, error: "نفذت الكمية من هذا المنتج حالياً" };
         }
       }
 
       // حفظ الطلب في قاعدة البيانات المحلية
-      // cost_price: سعر التكلفة لحظة الشراء — يُحفظ هنا ليُستخدم في حساب الأرباح حتى لو تغيّر لاحقاً.
-      // مهم: يُحفظ فقط لمنتجات external_api لأن price_per_unit هناك هو فعلاً سعر تكلفة المزوّد بالدولار.
-      // لأي نوع متجر آخر (وبالأخص "quantities" حيث price_per_unit = الكمية الأساسية وليس مبلغاً) يبقى 0،
-      // ومحرك الإحصائيات يعتمد عندها على default_profit للمنتج أو manual_profit المُدخل يدوياً على الطلب.
+      // cost_price: سعر التكلفة لحظة الشراء — يُحفظ هنا ليُستخدم في حساب الأرباح حتى لو تغيّر لاحقاً
+      // price_per_unit هو سعر تكلفة المزوّد فقط لمنتجات external_api؛ لباقي الأنواع (خصوصاً quantities) هو كمية لا مبلغ.
       const snapshotCostPrice = product.store_type === 'external_api'
         ? (parseFloat(String(product.price_per_unit || 0)) || 0)
         : 0;
@@ -6621,9 +7139,11 @@ async function startServer() {
           p_product_id: productId
         });
         if (rpcErr || !rpcResult || !rpcResult[0]) {
-          // نفدت الكمية بالضبط بين لحظة الفحص ولحظة التنفيذ: نلغي الطلب ونعيد الرصيد
+          // نفدت الكمية بالضبط بين لحظة الفحص ولحظة التنفيذ: نلغي الطلب ونعيد الرصيد المحجوز فعلياً
           await supabase.from("orders").update({ status: "cancelled", admin_response: "نفذت الكمية أثناء المعالجة" }).eq("id", order.id);
           await supabase.from("products").update({ available: false }).eq("id", productId);
+          // الطلب أُنشئ وخُصم رصيده فعلياً — نسترجع عبر الدالة الذرّية الوحيدة (idempotent)
+          await supabase.rpc("refund_order_once", { p_order_id: order.id });
           return { ok: false, statusCode: 409, error: "نفذت الكمية من هذا المنتج للتو. تم إلغاء الطلب ولم يُخصم أي رصيد." };
         }
         inventoryDeliveredContent = rpcResult[0].content;
@@ -6633,112 +7153,64 @@ async function startServer() {
       }
       // ====================================================================
 
-      // =================== [SECURITY FIX] خصم الرصيد بشكل ذرّي (Compare-And-Swap) ===================
-      // الكود القديم كان يخصم الرصيد بقراءة/كتابة غير ذرّية: `balance: user.balance - total`
-      // باستخدام قيمة user.balance المقروءة في بداية الدالة. هذا يفتح ثغرة Race Condition
-      // (TOCTOU — CWE-362): لو أرسل المستخدم عدة طلبات شراء متزامنة (مثلاً عبر سكربت)، كل الطلبات
-      // تقرأ نفس رصيد البداية وتجتاز فحص الكفاية (user.balance < total) بنجاح، ثم تكتب جميعها
-      // بناءً على نفس القيمة القديمة، فيُخصم رصيد أقل بكثير مما يجب — ما يسمح بشراء منتجات متعددة
-      // (أو مخزون فعلي) برصيد شخص واحد فقط (Balance Draining / Double-Spend).
-      // الإصلاح: تحديث ذرّي مشروط (UPDATE ... WHERE balance = <القيمة التي قرأناها>) — إن تغيّر
-      // الرصيد من طلب متزامن آخر بين القراءة والكتابة فإن هذا التحديث لن يطابق أي صف (0 rows)،
-      // فنُعيد قراءة الرصيد الفعلي ونعيد المحاولة (حتى 5 محاولات) بدل تنفيذ خصم غير صحيح.
-      let debited = false;
-      let insufficientAfterRace = false;
-      for (let attempt = 0; attempt < 5 && !debited; attempt++) {
-        const { data: freshUser, error: freshErr } = await supabase
-          .from("users").select("balance").eq("id", userId).single();
-        if (freshErr || !freshUser) break;
-        const freshBalance = Number(freshUser.balance);
-        if (freshBalance < total) { insufficientAfterRace = true; break; }
-        const { data: casRows, error: casErr } = await supabase
-          .from("users")
-          .update({ balance: freshBalance - total })
-          .eq("id", userId)
-          .eq("balance", freshBalance) // شرط الذرّية: ينجح فقط إن لم يتغيّر الرصيد منذ قراءته للتو
-          .select("id");
-        if (!casErr && Array.isArray(casRows) && casRows.length > 0) { debited = true; break; }
-        // فشل الشرط بسبب تعديل متزامن على نفس الصف (طلب/شحن آخر) — أعد المحاولة بقراءة جديدة
-      }
-      if (!debited) {
-        // تعارض شديد أو رصيد أصبح غير كافٍ فعلياً بسبب طلب متزامن آخر — لا نُكمل العملية
-        // (المنتج قد يكون تم تسليمه بالفعل عبر المخزون/المزود في هذه الحالة النادرة، لذا
-        // نجعل الطلب معلّقاً لمراجعة الإدارة يدوياً بدل إلغائه بصمت أو خصم رصيد خاطئ)
-        await supabase.from("orders").update({
-          status: "pending_admin",
-          admin_response: insufficientAfterRace
-            ? "تعذّر خصم الرصيد: أصبح غير كافٍ بسبب تعارض طلبات متزامنة — يتطلب مراجعة يدوية"
-            : "تعذّر خصم الرصيد بعد عدة محاولات (تعارض طلبات متزامنة) — يتطلب مراجعة يدوية"
-        }).eq("id", order.id);
-        logSecurityEvent("order-balance-cas-failed", req, `userId:${userId} orderId:${order.id} total:${total}`);
-        notifyAdmins("system_alerts", `⚠️ تعذّر خصم رصيد الطلب #ORD${order.id} تلقائياً بسبب تعارض طلبات متزامنة. يتطلب مراجعة يدوية فورية (تحقق من عدم تسليم المنتج بلا دفع).`);
-        return { ok: false, statusCode: 409, error: "تعذّر إتمام العملية بسبب ضغط طلبات متزامن، يرجى المحاولة مجدداً" };
-      }
+      // [SEC-FIX] الرصيد تم حجزه وخصمه بالفعل بشكل ذرّي أعلاه (deduct_balance_if_sufficient)
+      // قبل أي إجراء خارجي — لم نعد بحاجة لخصم إضافي هنا، والإبقاء عليه كان سيُسبب خصماً
+      // مضاعفاً غير صحيح بالاعتماد على قيمة user.balance القديمة.
       logActivity(userId, "order", `طلب شراء: ${product.name} بقيمة ${total}`, req);
-      // ====================================================================================
 
-      // عمولة الإحالة (ديناميكية من الإعدادات)
-      // [صمام أمان] هذه خطوة ثانوية تأتي بعد نجاح خصم رصيد العميل فعلياً (CAS أعلاه).
-      // فشلها (مثلاً DB بطيء مؤقتاً) لا يجب أن يُسقط استجابة النجاح للعميل — الطلب موجود
-      // فعلياً وتم الدفع، فقط عمولة المُحيل لم تُضف. نُسجّل الفشل وننبّه الأدمن بدل رمي 500.
+      // عمولة الإحالة = نسبة من صافي ربح الطلب (وليس من مبلغ الشراء ولا من الشحن)
       if (user.referred_by_id) {
-        const refResult = await safeExternalCall(
-          `referral-commission order:${order.id}`,
-          async () => {
-            const { data: refCommSetting2 } = await supabase.from("settings").select("value").eq("key", "referral_commission").single();
-            const refCommRate2 = parseFloat(refCommSetting2?.value || "5") / 100;
-            const commission = total * refCommRate2;
-            const { error: incErr } = await supabase.rpc("increment_balance", { user_id_param: user.referred_by_id, amount_param: commission });
-            if (incErr) throw incErr;
-            await supabase.from("transactions").insert({ user_id: user.referred_by_id, amount: commission, note: "عمولة إحالة", status: "approved" });
-            return commission;
-          },
-          { req }
-        );
-        if (!refResult.ok) {
-          notifyAdmins("system_alerts", `⚠️ فشل إضافة عمولة إحالة للطلب #ORD${order.id} (المُحيل: #${user.referred_by_id}). يتطلب مراجعة يدوية.\nالسبب: ${refResult.error}`);
+        try {
+          const { data: refCommSetting2 } = await supabase.from("settings").select("value").eq("key", "referral_commission").single();
+          const refCommRate2 = (parseFloat(refCommSetting2?.value || "5") || 5) / 100;
+          const netProfit = computeOrderNetProfit(product, total, safeQty, snapshotCostPrice);
+          const commission = Math.round(netProfit * refCommRate2 * 10000) / 10000;
+          if (commission > 0) {
+            await supabase.rpc("increment_balance", { user_id_param: user.referred_by_id, amount_param: commission });
+            await supabase.from("transactions").insert({ user_id: user.referred_by_id, amount: commission, note: `عمولة إحالة (${Math.round(refCommRate2 * 100)}% من صافي ربح الطلب #${order.id})`, status: "approved" });
+          }
+        } catch (refErr) {
+          console.error(`[REFERRAL] فشل حساب/إضافة عمولة الإحالة للطلب #${order.id}:`, refErr);
         }
       }
 
-      // إشعار تلجرام (استدعاء واحد فقط لتفادي إرسال إشعارين مكررين لنفس الطلب)
-      const orderTypeLabel = providerOrderFailed ? '⚠️ طلب معلّق (فشل API)' : orderMode === 'auto' ? '🌐 طلب تلقائي' : '⏳ طلب ينتظر الموافقة';
-      const externalInfo = ahminixOrderId ? `\nرقم طلب المزود: ${ahminixOrderId}\nالحالة لدى المزود: ${ahminixOrderStatus}` : (providerOrderFailed ? `\nسبب التعليق: ${providerFailReason}` : '');
-      const sourceLabel = source === "external_api" ? "🔌 API خارجي (نظام طرف ثالث)" : "🌐 الموقع/البوت";
-      const orderDateStrApi = order.created_at ? new Date(order.created_at).toLocaleString("ar-EG") : new Date().toLocaleString("ar-EG");
-      const adminMsg = [
-        `${orderTypeLabel} #ORD${order.id}`,
-        "",
-        `👤 العميل: ${user.name}`,
-        `🔢 رقم الدخول: #${user.id}`,
-        `📦 المنتج: ${product.name} (#${product.id})`,
-        `💵 الإجمالي: ${total}`,
-        `📌 الحالة: ${initialStatus === 'pending_admin' ? '⏳ قيد المراجعة' : orderTypeLabel}`,
-        `🗓️ التاريخ: ${orderDateStrApi}`,
-        `🌐 المصدر: ${sourceLabel}`,
-        `📋 بيانات إضافية: ${formatOrderExtraDataForBot(metaData)}`,
-      ].join("\n") + `${externalInfo}${initialStatus === 'pending_admin' ? '\n\n⚠️ يحتاج موافقتك من لوحة التحكم' : ''}`;
-      notifyAdmins("new_orders", adminMsg, { reply_markup: { inline_keyboard: buildOrderNotifyActionRow(order.id) } }, { type: "order", id: order.id });
+      // [AGENTS] عمولة الوكيل = نسبة من صافي ربح المتجر في الطلب (مرة واحدة، تُعكس عند الاسترجاع)
+      if (user.agent_id) {
+        await agentCore.applyAgentCommission({ orderId: order.id, buyerId: userId, agentId: user.agent_id, netProfit: computeOrderNetProfit(product, total, safeQty, snapshotCostPrice) });
+      }
 
       // إشعار فوري للمستخدم إذا تم قبول الطلب لحظياً
-      // [صمام أمان] استعلام + إرسال إشعار — غير حرج، الطلب أصلاً نجح ورجع للعميل بالـ response
-      // أدناه بغض النظر عن نجاح هذا الإشعار أو فشله.
       if (ahminixOrderStatus === 'accept' && ahminixReplayApi?.length > 0) {
-        await safeExternalCall(
-          `instant-order-telegram-notify order:${order.id}`,
-          async () => {
-            const { data: userTg, error: userTgErr } = await supabase.from("users").select("telegram_chat_id").eq("id", userId).single();
-            if (userTgErr) throw userTgErr;
-            if (userTg?.telegram_chat_id && userBot) {
-              const codes = ahminixReplayApi.filter(Boolean);
-              await userBot.sendMessage(
-                userTg.telegram_chat_id,
-                `✅ تم تنفيذ طلبك فوراً!\n\nالطلب: #ORD${order.id}\nالمنتج: ${product.name}\n\n🎁 بيانات التفعيل:\n${codes.join("\n")}`
-              );
-            }
-          },
-          { req, silent: true } // فشل الإشعار وحده لا يستحق تسجيل خطأ صاخب بالسيرفر
-        );
+        const { data: userTg } = await supabase.from("users").select("telegram_chat_id").eq("id", userId).single();
+        if (userTg?.telegram_chat_id && userBot) {
+          const codes = ahminixReplayApi.filter(Boolean);
+          userBot.sendMessage(
+            userTg.telegram_chat_id,
+            `✅ تم تنفيذ طلبك فوراً!\n\nالطلب: #ORD${order.id}\nالمنتج: ${product.name}\n\n🎁 بيانات التفعيل:\n${codes.join("\n")}`
+          ).catch(() => {});
+        }
       }
+
+      // إشعار بوت الأدمن بالطلب الجديد (هذا السيرفر يملك بوت الأدمن مباشرة).
+      const orderTypeLabelUser = providerOrderFailed ? '⚠️ طلب معلّق (فشل API)' : orderMode === 'auto' ? '🌐 طلب تلقائي' : '⏳ طلب ينتظر الموافقة';
+      const externalInfoUser = ahminixOrderId ? `\nرقم طلب المزود: ${ahminixOrderId}\nالحالة لدى المزود: ${ahminixOrderStatus}` : (providerOrderFailed ? `\nسبب التعليق: ${providerFailReason}` : '');
+      const sourceLabelUser = source === "external_api" ? "🔌 API خارجي (نظام طرف ثالث)" : source === "bot" ? "🤖 بوت تيليجرام" : "🌐 الموقع";
+      const orderDateStrUser = order.created_at ? new Date(order.created_at).toLocaleString("ar-EG") : new Date().toLocaleString("ar-EG");
+      const extraDataStrUser = formatOrderExtraDataForBot(metaData);
+      const orderAdminMsg = [
+        `${orderTypeLabelUser} #ORD${order.id}`,
+        "",
+        `👤 العميل: ${user.name}${userExtras.verifiedMark(user)}`,
+        `🔢 رقم الدخول: #${user.id}`,
+        `📦 المنتج: ${product.name} (#${product.id})`,
+        `🔢 الكمية: ${safeQty}`,
+        `💵 الإجمالي: ${total}`,
+        `📌 الحالة: ${initialStatus === 'pending_admin' ? '⏳ قيد المراجعة' : orderTypeLabelUser}`,
+        `🗓️ التاريخ: ${orderDateStrUser}`,
+        `🌐 المصدر: ${sourceLabelUser}`,
+        `📋 بيانات إضافية: ${extraDataStrUser}`,
+      ].join("\n") + `${externalInfoUser}${initialStatus === 'pending_admin' ? '\n\n⚠️ يحتاج موافقتك من لوحة التحكم' : ''}`;
+      notifyAdmins("new_orders", orderAdminMsg, { reply_markup: { inline_keyboard: buildOrderNotifyActionRow(order.id) } }, { type: "order", id: order.id });
 
       if (source === "external_api") {
         triggerOrderWebhook(order.id, initialStatus).catch(() => {});
@@ -6754,7 +7226,7 @@ async function startServer() {
           status: initialStatus,
           price: total,
           productName: product.name,
-          ...(providerOrderFailed ? { providerFailed: true, providerFailReason } : {}),
+          ...(providerOrderFailed ? { providerFailed: true } : {}),
           ...(ahminixOrderId ? {
             externalOrderId: ahminixOrderId,
             externalStatus: ahminixOrderStatus,
@@ -6766,9 +7238,32 @@ async function startServer() {
         }
       };
     } catch (e: any) {
-      return { ok: false, statusCode: 500, error: e?.message || "حدث خطأ داخلي", details: e };
+      // [FIX] لوغ مفصّل لسبب فشل إنشاء الطلب: الرسالة الحقيقية + تفاصيل الكائن (Supabase/PostgREST) + stack
+      const errMsg = e?.message || (typeof e === "object" ? JSON.stringify(e) : String(e));
+      console.error(
+        `[ORDER CREATE ERROR] ${new Date().toISOString()} | userId=${userId} productId=${productId}\n` +
+        `  → السبب: ${errMsg}` +
+        (e?.details || e?.hint || e?.code ? `\n  → تفاصيل: ${JSON.stringify({ details: e?.details, hint: e?.hint, code: e?.code })}` : "") +
+        (e?.stack ? `\n  → Stack:\n${e.stack}` : "")
+      );
+      // [SEC-FIX] خصم بلا إرجاع (money-loss): لو كان الرصيد قد خُصم قبل حدوث هذا الاستثناء
+      // (مثل TypeError: fetch failed عند الاتصال بالمزوّد) فالمسارات المُعالَجة أعلاه استدعت
+      // refundReservedBalance() بنفسها، لكن هذا المسار العام لم يكن يفعل ذلك — فيبقى الرصيد
+      // مخصوماً للأبد دون أي طلب ناجح يقابله.
+      if (balanceReserved) {
+        try {
+          await supabase.rpc("increment_balance", { user_id_param: userId, amount_param: total });
+          console.error(`[ORDER] تم إرجاع الرصيد المحجوز (${total}$) لمستخدم ${userId} بعد فشل غير متوقع`);
+        } catch (refundErr) {
+          console.error(`[ORDER] ❌ فشل إرجاع الرصيد المحجوز (${total}$) لمستخدم ${userId}! يتطلب تدخلاً يدوياً فورياً.`, refundErr);
+          notifyAdmins("system_alerts", `🚨 خصم رصيد بلا إرجاع — تدخل يدوي فوري مطلوب\nuserId=${userId} productId=${productId} amount=${total}$\nفشل إنشاء الطلب وفشل الإرجاع التلقائي أيضاً.`);
+        }
+        return { ok: false, statusCode: 500, error: errMsg ? "حدث خطأ غير متوقع، تم إرجاع رصيدك بالكامل. يرجى المحاولة مرة أخرى." : "فشل إنشاء الطلب، تم إرجاع رصيدك. يرجى المحاولة مرة أخرى." };
+      }
+      return { ok: false, statusCode: 500, error: errMsg || "فشل إنشاء الطلب، يرجى المحاولة مرة أخرى", details: e };
     }
   }
+  botOrderCore = createOrderCore; // [BOT-PARITY] إتاحة المنطق نفسه لبوت المستخدمين
 
   function isOrderError(r: CreateOrderResult): r is Extract<CreateOrderResult, { ok: false }> {
     return r.ok === false;
@@ -6846,18 +7341,25 @@ async function startServer() {
     try {
       const tokenId = (req as any).apiTokenId;
       const { products_id, base } = req.query as any;
-      let query = supabase.from("products").select("*, subcategories(name, category_id, categories(name))");
-      if (products_id) {
-        const ids = String(products_id).split(",").map((s) => s.trim()).filter(Boolean);
-        if (ids.length) query = query.in("id", ids);
+      const idList = products_id ? String(products_id).split(",").map((x) => x.trim()).filter(Boolean) : [];
+      const mkQuery = () => {
+        let q: any = supabase.from("products").select("*, subcategories(name, category_id, categories(name))");
+        if (idList.length) q = q.in("id", idList);
+        return q;
+      };
+      // [FIX-PAGINATION] جلب مُصفّح: حدّ PostgREST 1000 صف كان يُسقط المنتجات بعد الألف من قائمة الـ API
+      let data: any[] = [];
+      try {
+        data = await fetchAllRowsPaged((f, t) => mkQuery().order("order_index", { ascending: true }).order("id", { ascending: true }).range(f, t));
+      } catch (err: any) {
+        if (err?.code !== "42703") throw err;
+        data = await fetchAllRowsPaged((f, t) => mkQuery().order("id", { ascending: true }).range(f, t));
       }
-      const { data, error } = await query;
-      if (error) throw error;
 
-      const checks = await Promise.all((data || []).map((p: any) => isProductAllowedForToken(tokenId, p.id)));
-      const allowed = (data || []).filter((_: any, i: number) => checks[i]);
-      const apiDiscountPercent = await getEffectiveApiDiscountPercent(tokenId);
-      res.json({ status: "OK", data: allowed.map((p: any) => mapProductForClientApi(p, !!base, apiDiscountPercent)) });
+      const isAllowed = await getTokenAllowanceChecker(tokenId);
+      const allowed = (data || []).filter((p: any) => isAllowed(p));
+      const apiDiscountFor = await getApiDiscountResolver(tokenId);
+      res.json({ status: "OK", data: allowed.map((p: any) => mapProductForClientApi(p, !!base, apiDiscountFor(p))) });
     } catch (e: any) {
       safeError(res, e, undefined, req);
     }
@@ -6869,17 +7371,23 @@ async function startServer() {
       const categoryId = req.params.categoryId;
 
       const { data: subSubCategories } = await supabase.from("sub_sub_categories").select("*").eq("subcategory_id", categoryId).order("order_index");
-      const { data: products } = await supabase
-        .from("products").select("*, subcategories(name, category_id, categories(name))").eq("subcategory_id", categoryId);
+      const mkContentQuery = () => supabase.from("products").select("*, subcategories(name, category_id, categories(name))").eq("subcategory_id", categoryId);
+      let products: any[] = [];
+      try {
+        products = await fetchAllRowsPaged((f, t) => mkContentQuery().order("order_index", { ascending: true }).order("id", { ascending: true }).range(f, t));
+      } catch (err: any) {
+        if (err?.code !== "42703") throw err;
+        products = await fetchAllRowsPaged((f, t) => mkContentQuery().order("id", { ascending: true }).range(f, t));
+      }
 
-      const checks = await Promise.all((products || []).map((p: any) => isProductAllowedForToken(tokenId, p.id)));
-      const allowedProducts = (products || []).filter((_: any, i: number) => checks[i]);
-      const apiDiscountPercent = await getEffectiveApiDiscountPercent(tokenId);
+      const isAllowedContent = await getTokenAllowanceChecker(tokenId);
+      const allowedProducts = (products || []).filter((p: any) => isAllowedContent(p));
+      const apiDiscountFor = await getApiDiscountResolver(tokenId);
 
       res.json({
         status: "OK",
         categories: subSubCategories || [],
-        products: allowedProducts.map((p: any) => mapProductForClientApi(p, false, apiDiscountPercent)),
+        products: allowedProducts.map((p: any) => mapProductForClientApi(p, false, apiDiscountFor(p))),
       });
     } catch (e: any) {
       safeError(res, e, undefined, req);
@@ -7230,7 +7738,7 @@ async function startServer() {
           api_token_enc: encrypted,
           notes: notes || null,
           order_method: order_method ? String(order_method).trim().toUpperCase() : "POST",
-          provider_type: provider_type === "megaapi" ? "megaapi" : "standard",
+          provider_type: provider_type === "megaapi" ? "megaapi" : provider_type === "canboso" ? "canboso" : "standard",
           is_active: true
         })
         .select("id, name, base_url, is_active, created_at, notes, provider_type")
@@ -7257,7 +7765,7 @@ async function startServer() {
           } else if (k === "order_method") {
             payload[k] = ["GET", "POST"].includes(String(req.body[k]).trim().toUpperCase()) ? String(req.body[k]).trim().toUpperCase() : "POST";
           } else if (k === "provider_type") {
-            payload[k] = req.body[k] === "megaapi" ? "megaapi" : "standard";
+            payload[k] = req.body[k] === "megaapi" ? "megaapi" : req.body[k] === "canboso" ? "canboso" : "standard";
           } else {
             payload[k] = req.body[k];
           }
@@ -7291,7 +7799,9 @@ async function startServer() {
     try {
       const provider = await getProvider(Number(req.params.id));
       if (!provider) return res.status(404).json({ error: "المزود غير موجود أو غير نشط" });
-      const data = provider.provider_type === "megaapi"
+      const data = provider.provider_type === "canboso"
+        ? await canbosoGetProfile(provider.base_url, provider.api_token)
+        : provider.provider_type === "megaapi"
         ? await megaApiGetProfile(provider.base_url, provider.api_token)
         : await providerGetProfile(provider.base_url, provider.api_token);
       res.json({ provider: provider.name, ...data });
@@ -7303,7 +7813,9 @@ async function startServer() {
     try {
       const provider = await getProvider(Number(req.params.id));
       if (!provider) return res.status(404).json({ error: "المزود غير موجود أو غير نشط" });
-      const products = provider.provider_type === "megaapi"
+      const products = provider.provider_type === "canboso"
+        ? await canbosoGetProducts(provider.base_url, provider.api_token)
+        : provider.provider_type === "megaapi"
         ? await megaApiGetProducts(provider.base_url, provider.api_token)
         : await providerGetProducts(provider.base_url, provider.api_token);
       // [FIX] بعض المزوّدين يرسلون params كعناصر كائن (object) بدل نص خام. الواجهة تعرض هذه
@@ -7342,7 +7854,9 @@ async function startServer() {
       }> = {};
       for (const o of productOverrides) { if (o.id) overridesMap[o.id] = o; }
 
-      const allProducts = provider.provider_type === "megaapi"
+      const allProducts = provider.provider_type === "canboso"
+        ? await canbosoGetProducts(provider.base_url, provider.api_token)
+        : provider.provider_type === "megaapi"
         ? await megaApiGetProducts(provider.base_url, provider.api_token)
         : await providerGetProducts(provider.base_url, provider.api_token);
       if (!allProducts.length) return res.status(400).json({ error: "لم يتم جلب أي منتجات من المزود" });
@@ -7612,7 +8126,9 @@ async function startServer() {
       const provider = await getProvider(Number(req.params.id));
       if (!provider) return res.status(404).json({ error: "المزود غير موجود" });
       const { uuid } = req.query;
-      const data = provider.provider_type === "megaapi"
+      const data = provider.provider_type === "canboso"
+        ? await canbosoCheckOrder(provider.base_url, provider.api_token, req.params.orderId)
+        : provider.provider_type === "megaapi"
         ? (uuid === "1"
             ? await megaApiCheckOrderByUuid(provider.base_url, provider.api_token, req.params.orderId)
             : await megaApiCheckOrder(provider.base_url, provider.api_token, req.params.orderId))
@@ -7642,7 +8158,9 @@ async function startServer() {
       if (!first) return res.status(404).json({ error: "لا يوجد مزود نشط" });
       const provider = await getProvider(first.id);
       if (!provider) return res.status(404).json({ error: "فشل جلب المزود" });
-      const products = provider.provider_type === "megaapi"
+      const products = provider.provider_type === "canboso"
+        ? await canbosoGetProducts(provider.base_url, provider.api_token)
+        : provider.provider_type === "megaapi"
         ? await megaApiGetProducts(provider.base_url, provider.api_token)
         : await providerGetProducts(provider.base_url, provider.api_token);
       res.json({ status: "OK", count: products.length, products });
@@ -7670,7 +8188,9 @@ async function startServer() {
       const overridesMap: Record<number, any> = {};
       for (const o of productOverrides) { if (o.id) overridesMap[o.id] = o; }
 
-      const allProducts = provider.provider_type === "megaapi"
+      const allProducts = provider.provider_type === "canboso"
+        ? await canbosoGetProducts(provider.base_url, provider.api_token)
+        : provider.provider_type === "megaapi"
         ? await megaApiGetProducts(provider.base_url, provider.api_token)
         : await providerGetProducts(provider.base_url, provider.api_token);
       if (!allProducts.length) return res.status(400).json({ error: "لم يتم جلب أي منتجات" });
@@ -8009,6 +8529,9 @@ async function startServer() {
           if (!loopProvider) { results.push({ orderId: order.id, error: "لا يوجد مزود" }); continue; }
 
           const doCheck = async () => {
+            if (loopProvider.provider_type === "canboso") {
+              return await canbosoCheckOrder(loopProvider.base_url, loopProvider.api_token, ahminixId);
+            }
             if (loopProvider.provider_type === "megaapi") {
               if (ahminixUuid) return await megaApiCheckOrderByUuid(loopProvider.base_url, loopProvider.api_token, ahminixUuid);
               return await megaApiCheckOrder(loopProvider.base_url, loopProvider.api_token, ahminixId);
@@ -8157,8 +8680,8 @@ async function startServer() {
         has_api_key: !!g.api_key_enc,
         has_api_secret: !!g.api_secret_enc,
         max_age_minutes: Number(g.max_age_minutes) || 0,
-        verification_mode: g.gateway_code !== "binance" ? ((g.verification_mode === "invoices" || g.verification_mode === "webhook") ? g.verification_mode : "transactions") : undefined,
-        webhook_url: g.gateway_code !== "binance" ? webhookUrl : undefined,
+        verification_mode: ((g.verification_mode === "invoices" || g.verification_mode === "webhook") ? g.verification_mode : "transactions"),
+        webhook_url: webhookUrl,
       }));
       res.json(sanitized);
     } catch (e: any) { safeError(res, e, undefined, req); }
@@ -8174,7 +8697,7 @@ async function startServer() {
       if (api_url !== undefined) payload.api_url = String(api_url).trim().replace(/[/]+$/, "");
       if (is_active !== undefined) payload.is_active = !!is_active;
       if (verification_mode !== undefined) {
-        if (code === "binance") return res.status(400).json({ error: "نظام التحقق (verification_mode) غير متاح لـ Binance Pay" });
+        if (code === "binance" && verification_mode === "webhook") return res.status(400).json({ error: "وضع Webhook غير متاح لـ Binance حالياً" });
         if (!["transactions", "invoices", "webhook"].includes(String(verification_mode))) {
           return res.status(400).json({ error: "قيمة نظام التحقق غير صحيحة" });
         }
@@ -8295,6 +8818,17 @@ async function startServer() {
   // GET /api/transactions/shamcash-invoice/pending — يتحقق إن كان للمستخدم الحالي فاتورة شام كاش
   // معلّقة سارية الصلاحية بعد، ليتمكن من العودة إليها (مثلاً بعد تحديث الصفحة أو إعادة فتح
   // المحفظة) بدل أن يضطر لبدء فاتورة جديدة أو يخسر الفاتورة التي أنشأها فعلاً.
+  // [PHASE-3] بوابة توثيق الهوية لطرق الدفع التي تتطلبها (التحقق من السيرفر دائماً — لا يعتمد على الواجهة).
+  async function identityGate(userId: any, paymentMethodId: any): Promise<string | null> {
+    try {
+      const { data: m, error: mErr } = await supabase.from("payment_methods").select("requires_identity").eq("id", paymentMethodId).maybeSingle();
+      if (mErr) return "تعذر التحقق من متطلبات طريقة الدفع، حاول مجدداً.";
+      if (!m || !m.requires_identity) return null;
+      const { data: u } = await supabase.from("users").select("identity_verified").eq("id", userId).maybeSingle();
+      return u?.identity_verified ? null : "هذه الطريقة تتطلب توثيق الهوية. وثّق هويتك من صفحة حسابي أولاً.";
+    } catch { return "تعذر التحقق من حالة توثيق الهوية، حاول مجدداً."; }
+  }
+
   app.get("/api/transactions/shamcash-invoice/pending", authenticate, async (req, res) => {
     try {
       const userId = (req as any).userId;
@@ -8312,6 +8846,7 @@ async function startServer() {
       const { paymentMethodId, amount } = req.body;
       if (!paymentMethodId || !amount) return res.status(400).json({ error: "بيانات ناقصة" });
       if (!isValidId(paymentMethodId)) return res.status(400).json({ error: "طريقة دفع غير صحيحة" });
+      { const idBlock = await identityGate(userId, paymentMethodId); if (idBlock) return res.status(403).json({ error: idBlock, code: "IDENTITY_REQUIRED" }); }
 
       // [RESUME] إن كانت للمستخدم فاتورة معلّقة سارية بالفعل، نُعيدها كما هي بدل إنشاء فاتورة
       // وحجز "قيد التحقق" جديدين — يمنع تكدّس عدة حجوزات معلّقة لمستخدم واحد ويتيح له إكمال
@@ -8458,6 +8993,7 @@ async function startServer() {
       const { data: inv } = await supabase.from("shamcash_invoices")
         .select("*").eq("invoice_number", invoiceNumber).eq("user_id", userId).single();
       if (!inv) return res.status(404).json({ error: "الفاتورة غير موجودة" });
+      { const idBlock = await identityGate(userId, inv.payment_method_id); if (idBlock) return res.status(403).json({ error: idBlock, code: "IDENTITY_REQUIRED" }); }
       if (inv.status !== "pending") {
         const map: Record<string, string> = { paid: "هذه الفاتورة مدفوعة بالفعل.", expired: "انتهت صلاحية هذه الفاتورة.", cancelled: "تم إلغاء هذه الفاتورة." };
         return res.status(409).json({ error: map[inv.status] || "حالة الفاتورة لا تسمح بالتحقق" });
@@ -8561,6 +9097,7 @@ async function startServer() {
         return res.status(400).json({ error: "بيانات ناقصة" });
       }
       if (!isValidId(paymentMethodId)) return res.status(400).json({ error: "طريقة دفع غير صحيحة" });
+      { const idBlock = await identityGate(userId, paymentMethodId); if (idBlock) return res.status(403).json({ error: idBlock, code: "IDENTITY_REQUIRED" }); }
       // نسمح بمبلغ أكبر إذا كان بالليرة السورية (حتى 50 مليون)
       const maxAmount = (inputCurrency === "SYP" || String(inputCurrency).toUpperCase() === "SYP") ? 50000000 : 100000;
       if (!isValidAmount(amount, 0.01, maxAmount)) return res.status(400).json({ error: "المبلغ غير صحيح" });
@@ -8870,6 +9407,7 @@ async function startServer() {
       const { paymentMethodId, amount, originalAmount, originalCurrency, note, receiptImageUrl, customFieldsData } = req.body;
       // Validation
       if (!isValidId(paymentMethodId)) return res.status(400).json({ error: "طريقة دفع غير صحيحة" });
+      { const idBlock = await identityGate(userId, paymentMethodId); if (idBlock) return res.status(403).json({ error: idBlock, code: "IDENTITY_REQUIRED" }); }
       if (!isValidAmount(amount, 0.01, 100000)) return res.status(400).json({ error: "المبلغ يجب أن يكون رقماً موجباً" });
       if (note && typeof note === "string" && note.length > 300) return res.status(400).json({ error: "الملاحظة طويلة جداً (أقصاه 300 حرف)" });
       if (receiptImageUrl && !isValidUrl(receiptImageUrl)) return res.status(400).json({ error: "رابط الإيصال غير صحيح" });
@@ -9735,6 +10273,7 @@ ${userContext}
   app.use("/api/admin/order-items", permGuard("finance"));
   app.use("/api/admin/analytics", permGuard("analytics"));
   app.use("/api/admin/vouchers", permGuard("vouchers"));
+  app.use("/api/admin/ranks", permGuard("rewards"));
   app.use("/api/admin/currencies", permGuard("currencies"));
   app.use("/api/admin/notify", requirePermission("settings_bots", "edit"));
   app.use("/api/admin/broadcast", requirePermission("settings_bots", "edit"));
@@ -10355,7 +10894,7 @@ ${userContext}
 
   app.get("/api/admin/users", async (req, res) => {
     try {
-      const { data, error } = await supabase.from("users").select("id, name, email, phone, balance, is_vip, is_banned, is_blocked, blocked_until, avatar_url, created_at").order("created_at", { ascending: false });
+      const { data, error } = await supabase.from("users").select("id, name, email, phone, balance, is_vip, is_banned, is_blocked, blocked_until, avatar_url, created_at, rank_id, manual_rank_id").order("created_at", { ascending: false });
       if (error) throw error;
       res.json(Array.isArray(data) ? data : []);
     } catch (e: any) {
@@ -10369,7 +10908,7 @@ ${userContext}
       if (!q) return res.json([]);
       const esc = q.replace(/[%_,]/g, "");
       const isNumeric = /^\d+$/.test(q);
-      const cols = "id, name, email, phone, balance, is_vip, is_banned, is_blocked, blocked_until, avatar_url, created_at";
+      const cols = "id, name, email, phone, balance, is_vip, is_banned, is_blocked, blocked_until, avatar_url, created_at, rank_id, manual_rank_id";
       let data: any[] = [];
       if (isNumeric) {
         const { data: idMatch, error: idErr } = await supabase.from("users").select(cols).eq("id", q).limit(20);
@@ -10440,6 +10979,25 @@ ${userContext}
     }
   });
 
+  // [AUTO-BANS] صفحة رفع الحظر التلقائي المؤقت (فخ العسل، تجاوز الحد، بصمة الجهاز...)
+  app.use("/api/admin/auto-bans", adminAuth, permGuard("users"));
+  app.get("/api/admin/auto-bans", adminAuth, async (req, res) => {
+    try {
+      const { bans, storeReachable } = await collectAutoBans(typeof req.query.q === "string" ? req.query.q : "");
+      res.json({ bans, storeReachable, now: Date.now() });
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+  app.post("/api/admin/auto-bans/lift", adminAuth, async (req, res) => {
+    try {
+      const all = req.body?.all === true;
+      const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+      if (!all && !ids.length) return res.status(400).json({ error: "حدد عنصراً واحداً على الأقل" });
+      const r = await liftAutoBansEverywhere({ all, ids });
+      logAdminActivity({ action_type: "auto_bans_lifted", target_model: "security", target_id: all ? "all" : ids.slice(0, 5).join(","), details: all ? `رفع كل الحظر التلقائي (${r.lifted})` : `رفع حظر تلقائي عن ${r.lifted} عنصر`, req }).catch(() => {});
+      res.json({ success: true, ...r });
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
   app.post("/api/admin/users/:id/block", adminAuth, async (req, res) => {
     try {
       if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
@@ -10483,6 +11041,540 @@ ${userContext}
       console.error("Delete user error:", e);
       safeError(res, e, undefined, req);
     }
+  });
+
+  // =================== RANKS (نظام الرتب) — إدارة ===================
+  const RANK_COLS = "id, name, image_url, color, required_amount, has_discount, discount_percent, description, benefits, is_active, sort_order, created_at, updated_at";
+
+  const sanitizeRankPayload = (body: any, partial: boolean) => {
+    const out: any = {};
+    const err = (m: string) => ({ error: m });
+    if (!partial || body.name !== undefined) {
+      const name = String(body.name ?? "").trim();
+      if (!name || name.length > 60) return err("اسم الرتبة مطلوب (حتى 60 حرفاً)");
+      out.name = name;
+    }
+    if (body.image_url !== undefined) {
+      const img = String(body.image_url ?? "").trim();
+      if (img && !/^https?:\/\//i.test(img) && !img.startsWith("/")) return err("رابط صورة الرتبة غير صحيح");
+      out.image_url = img.slice(0, 1000);
+    }
+    if (body.color !== undefined) {
+      const c = String(body.color ?? "").trim();
+      if (c && !/^#[0-9a-fA-F]{6}$/.test(c)) return err("لون الرتبة يجب أن يكون بصيغة #RRGGBB");
+      out.color = c || "#e11d48";
+    }
+    if (!partial || body.required_amount !== undefined) {
+      const amt = parseFloat(String(body.required_amount));
+      if (!Number.isFinite(amt) || amt < 0 || amt > 100000000) return err("المبلغ المطلوب للرتبة غير صحيح");
+      out.required_amount = amt;
+    }
+    if (body.has_discount !== undefined) out.has_discount = !!body.has_discount;
+    if (body.discount_percent !== undefined) {
+      const pct = parseFloat(String(body.discount_percent));
+      if (!Number.isFinite(pct) || pct < 0 || pct >= 100) return err("نسبة الخصم يجب أن تكون بين 0 و 99");
+      out.discount_percent = pct;
+    }
+    if (body.description !== undefined) out.description = String(body.description ?? "").slice(0, 1000);
+    if (body.benefits !== undefined) out.benefits = String(body.benefits ?? "").slice(0, 2000);
+    if (body.is_active !== undefined) out.is_active = !!body.is_active;
+    if (body.sort_order !== undefined) {
+      const so = parseInt(String(body.sort_order), 10);
+      if (!Number.isFinite(so) || so < 0 || so > 1000) return err("ترتيب العرض غير صحيح");
+      out.sort_order = so;
+    }
+    if (out.has_discount === false) out.discount_percent = 0;
+    return { data: out };
+  };
+
+  app.get("/api/admin/ranks", async (req, res) => {
+    try {
+      const { data, error } = await supabase.from("ranks").select(RANK_COLS).order("sort_order", { ascending: true });
+      if (error) throw error;
+      const ranks = Array.isArray(data) ? data : [];
+      const { data: counts } = await supabase.from("users").select("rank_id");
+      const countMap: Record<string, number> = {};
+      for (const row of counts || []) { if (row.rank_id != null) countMap[String(row.rank_id)] = (countMap[String(row.rank_id)] || 0) + 1; }
+      const { data: allScopes } = await supabase.from("rank_categories").select("rank_id, category_type, category_id");
+      const scopeMap: Record<string, any[]> = {};
+      for (const row of allScopes || []) {
+        const k = String(row.rank_id);
+        (scopeMap[k] = scopeMap[k] || []).push({ category_type: row.category_type, category_id: row.category_id });
+      }
+      res.json(ranks.map((r: any) => ({ ...r, users_count: countMap[String(r.id)] || 0, categories: scopeMap[String(r.id)] || [] })));
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  app.post("/api/admin/ranks", async (req, res) => {
+    try {
+      const parsed = sanitizeRankPayload(req.body || {}, false);
+      if ("error" in parsed) return res.status(400).json(parsed);
+      const { data, error } = await supabase.from("ranks").insert(parsed.data).select(RANK_COLS).single();
+      if (error) throw error;
+      await supabase.rpc("recalc_all_user_ranks");
+      logAdminActivity({ action_type: "rank_created", target_model: "ranks", target_id: String(data.id), details: `إضافة رتبة جديدة: ${data.name}`, req }).catch(() => {});
+      res.json(data);
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  app.put("/api/admin/ranks/:id", async (req, res) => {
+    try {
+      if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
+      const parsed = sanitizeRankPayload(req.body || {}, true);
+      if ("error" in parsed) return res.status(400).json(parsed);
+      if (Object.keys(parsed.data).length === 0) return res.status(400).json({ error: "لا توجد حقول للتعديل" });
+      const { data, error } = await supabase.from("ranks").update({ ...parsed.data, updated_at: new Date().toISOString() }).eq("id", req.params.id).select(RANK_COLS).single();
+      if (error) throw error;
+      // أي تغيير في المبلغ/التفعيل/الترتيب قد يغيّر رتب المستخدمين — نعيد الحساب للجميع
+      await supabase.rpc("recalc_all_user_ranks");
+      logAdminActivity({ action_type: "rank_updated", target_model: "ranks", target_id: String(data.id), details: `تعديل الرتبة: ${data.name}`, req }).catch(() => {});
+      res.json(data);
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  app.delete("/api/admin/ranks/:id", async (req, res) => {
+    try {
+      if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
+      const { count } = await supabase.from("ranks").select("id", { count: "exact", head: true });
+      if ((count || 0) <= 1) return res.status(400).json({ error: "لا يمكن حذف آخر رتبة في النظام" });
+      const { error } = await supabase.from("ranks").delete().eq("id", req.params.id);
+      if (error) throw error;
+      await supabase.from("discount_rules").delete().eq("owner_type", "rank").eq("owner_id", req.params.id); // [PHASE-2]
+      await supabase.rpc("recalc_all_user_ranks");
+      res.json({ success: true });
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  // نطاق خصم الرتبة: الأقسام/الأقسام الفرعية التي يُطبَّق عليها خصم هذه الرتبة فقط —
+  // أي قسم لا يظهر هنا لا يُطبَّق عليه الخصم أبداً (نفس نمط api_token_categories).
+  app.get("/api/admin/ranks/:id/categories", async (req, res) => {
+    try {
+      const { data, error } = await supabase.from("rank_categories").select("*").eq("rank_id", req.params.id);
+      if (error) throw error;
+      res.json(Array.isArray(data) ? data : []);
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  app.post("/api/admin/ranks/:id/categories", async (req, res) => {
+    try {
+      if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
+      const { category_type, category_id } = req.body || {};
+      if (!["category", "subcategory"].includes(category_type) || !isValidId(category_id)) {
+        return res.status(400).json({ error: "category_type و category_id مطلوبان وصحيحان" });
+      }
+      const { data, error } = await supabase
+        .from("rank_categories")
+        .insert({ rank_id: req.params.id, category_type, category_id })
+        .select("*")
+        .single();
+      if (error) throw error;
+      res.json(data);
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  app.delete("/api/admin/ranks/:id/categories", async (req, res) => {
+    try {
+      const { category_type, category_id } = req.body || {};
+      const { error } = await supabase
+        .from("rank_categories")
+        .delete()
+        .eq("rank_id", req.params.id)
+        .eq("category_type", category_type)
+        .eq("category_id", category_id);
+      if (error) throw error;
+      res.json({ success: true });
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  // استبدال كامل نطاق خصم الرتبة دفعة واحدة (يُستخدم من واجهة تحرير الرتبة)
+  app.put("/api/admin/ranks/:id/categories", async (req, res) => {
+    try {
+      if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      const clean = items
+        .filter((it: any) => it && ["category", "subcategory"].includes(it.category_type) && isValidId(it.category_id))
+        .map((it: any) => ({ rank_id: req.params.id, category_type: it.category_type, category_id: it.category_id }));
+      const { error: delErr } = await supabase.from("rank_categories").delete().eq("rank_id", req.params.id);
+      if (delErr) throw delErr;
+      if (clean.length > 0) {
+        const { error: insErr } = await supabase.from("rank_categories").insert(clean);
+        if (insErr) throw insErr;
+      }
+      res.json({ success: true, count: clean.length });
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [PHASE-3] توثيق الهوية — إدارة الطلبات (الصور في مخزن خاص، تُبثّ عبر السيرفر للأدمن فقط)
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [PHASE-BOTS] المنطق في storeCore.ts (مشترك مع بوت الأدمن) — المسارات هنا غلاف رقيق فقط
+  const coreFail = (res: any, e: any, req: any) => {
+    if (e instanceof CoreError) return res.status(e.status).json({ error: e.message });
+    return safeError(res, e, undefined, req);
+  };
+
+  app.get("/api/admin/identity/settings", async (req, res) => {
+    try { res.json(await storeCore.getIdentitySettings()); } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.put("/api/admin/identity/settings", async (req, res) => {
+    try {
+      await storeCore.setIdentitySettings({ enabled: req.body?.enabled === undefined ? undefined : !!req.body.enabled, description: req.body?.description });
+      logAdminActivity({ action_type: "identity_settings_updated", target_model: "settings", target_id: "identity", details: "تحديث إعدادات توثيق الهوية", req }).catch(() => {});
+      res.json({ success: true });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  // =================== [AGENTS] إدارة نظام الوكلاء ودليل "وكلائنا" ===================
+  app.get("/api/admin/agents/settings", async (_req, res) => {
+    try { res.json(await agentCore.getAgentSettings(true)); } catch (e: any) { coreFail(res, e, _req); }
+  });
+
+  app.put("/api/admin/agents/settings", async (req, res) => {
+    try {
+      const b = req.body || {};
+      const rows: Array<{ key: string; value: string }> = [];
+      if (b.enabled !== undefined) rows.push({ key: "agents_enabled", value: b.enabled ? "true" : "false" });
+      if (b.mode !== undefined) {
+        if (b.mode !== "all" && b.mode !== "selected") return res.status(400).json({ error: "نمط التفعيل غير صالح" });
+        rows.push({ key: "agents_mode", value: b.mode });
+      }
+      if (b.percent !== undefined) {
+        const pct = Number(b.percent);
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) return res.status(400).json({ error: "نسبة العمولة يجب أن تكون بين 0 و100" });
+        rows.push({ key: "agent_commission_percent", value: String(Math.round(pct * 100) / 100) });
+      }
+      if (b.directoryEnabled !== undefined) rows.push({ key: "agents_directory_enabled", value: b.directoryEnabled ? "true" : "false" });
+      if (rows.length) {
+        const { error } = await supabase.from("settings").upsert(rows, { onConflict: "key" });
+        if (error) throw error;
+      }
+      agentCore.invalidate();
+      logAdminActivity({ action_type: "agents_settings_updated", target_model: "settings", target_id: "agents", details: `تحديث إعدادات الوكلاء: ${rows.map(r => `${r.key}=${r.value}`).join("، ")}`, req }).catch(() => {});
+      res.json(await agentCore.getAgentSettings(true));
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  // قائمة الوكلاء: المفعّلون يدوياً + كل من لديه عملاء مسجّلون عبره
+  app.get("/api/admin/agents", async (req, res) => {
+    try {
+      const cols = "id, name, email, agent_enabled, agent_code, is_banned, created_at, agent_commission_percent";
+      const enabledRows = await fetchAllRowsPaged<any>((f, t) => supabase.from("users").select(cols).eq("agent_enabled", true).order("id").range(f, t));
+      const clientRows = await fetchAllRowsPaged<any>((f, t) => supabase.from("users").select("agent_id").not("agent_id", "is", null).eq("is_verified", true).order("id").range(f, t));
+      const clientCount: Record<string, number> = {};
+      for (const r of clientRows) clientCount[r.agent_id] = (clientCount[r.agent_id] || 0) + 1;
+      const byId: Record<string, any> = {};
+      for (const u of enabledRows) byId[u.id] = u;
+      const missing = Object.keys(clientCount).filter(id => !byId[id]);
+      for (let i = 0; i < missing.length; i += 200) {
+        const { data } = await supabase.from("users").select(cols).in("id", missing.slice(i, i + 200));
+        for (const u of data || []) byId[u.id] = u;
+      }
+      const comms = await fetchAllRowsPaged<any>((f, t) => supabase.from("agent_commissions").select("agent_id, amount, reversed_at").order("id").range(f, t));
+      const commTotal: Record<string, number> = {};
+      for (const c of comms) if (!c.reversed_at) commTotal[c.agent_id] = (commTotal[c.agent_id] || 0) + (Number(c.amount) || 0);
+      const settings = await agentCore.getAgentSettings(true);
+      const list = Object.values(byId).map((u: any) => ({
+        id: u.id, name: u.name, email: u.email, agent_enabled: !!u.agent_enabled, agent_code: u.agent_code,
+        is_active_agent: agentCore.isAgentWith(settings, u),
+        custom_percent: u.agent_commission_percent === null || u.agent_commission_percent === undefined ? null : Number(u.agent_commission_percent),
+        effective_percent: agentCore.effectivePercent(settings, u),
+        clients_count: clientCount[u.id] || 0,
+        total_commission: Math.round((commTotal[u.id] || 0) * 10000) / 10000,
+      })).sort((a: any, b: any) => b.clients_count - a.clients_count || b.id - a.id);
+      res.json({ agents: list, settings });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.post("/api/admin/agents/users/:id", async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "رقم المستخدم غير صالح" });
+      const enabled = !!req.body?.enabled;
+      const { data: u, error } = await supabase.from("users").update({ agent_enabled: enabled }).eq("id", id).select("id, name").maybeSingle();
+      if (error) throw error;
+      if (!u) return res.status(404).json({ error: "المستخدم غير موجود" });
+      const code = enabled ? await agentCore.ensureAgentCode(id) : null;
+      logAdminActivity({ action_type: enabled ? "agent_enabled" : "agent_disabled", target_model: "users", target_id: String(id), details: `${enabled ? "تفعيل" : "إلغاء"} حساب الوكيل للمستخدم ${u.name} (#${id})`, req }).catch(() => {});
+      res.json({ success: true, agent_code: code });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  // نسبة عمولة مخصّصة لوكيل معيّن (null = العودة للنسبة العامة)
+  app.post("/api/admin/agents/users/:id/percent", async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "رقم المستخدم غير صالح" });
+      const raw = req.body?.percent;
+      let pct: number | null = null;
+      if (raw !== null && raw !== undefined && raw !== "") {
+        pct = Number(raw);
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) return res.status(400).json({ error: "النسبة يجب أن تكون بين 0 و100" });
+        pct = Math.round(pct * 100) / 100;
+      }
+      const { data: u, error } = await supabase.from("users").update({ agent_commission_percent: pct }).eq("id", id).select("id, name").maybeSingle();
+      if (error) throw error;
+      if (!u) return res.status(404).json({ error: "المستخدم غير موجود" });
+      logAdminActivity({ action_type: "agent_percent_updated", target_model: "users", target_id: String(id), details: pct === null ? `إعادة الوكيل ${u.name} (#${id}) للنسبة العامة` : `نسبة عمولة الوكيل ${u.name} (#${id}) = ${pct}%`, req }).catch(() => {});
+      res.json({ success: true, percent: pct });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.get("/api/admin/agents/users/:id/clients", async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "رقم المستخدم غير صالح" });
+      res.json(await agentCore.getAgentClients(id, 1000));
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  const cleanDirectoryInput = (b: any) => {
+    const str = (v: any, max: number) => (v === undefined || v === null) ? null : (String(v).trim().slice(0, max) || null);
+    const url = (v: any) => { const x = str(v, 500); return x && /^https?:\/\//i.test(x) ? x : (x ? `https://${x}` : null); };
+    return {
+      name: str(b.name, 100),
+      image_url: str(b.image_url, 1000),
+      website_url: url(b.website_url),
+      phone: str(b.phone, 40),
+      location: str(b.location, 300),
+      description: str(b.description, 1000),
+      is_active: b.is_active === undefined ? true : !!b.is_active,
+      sort_order: Number.isFinite(Number(b.sort_order)) ? Math.trunc(Number(b.sort_order)) : 0,
+    };
+  };
+
+  app.get("/api/admin/agents/directory", async (req, res) => {
+    try {
+      const { data, error } = await supabase.from("agents_directory").select("*").order("sort_order").order("id");
+      if (error) throw error;
+      res.json(data || []);
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.post("/api/admin/agents/directory", async (req, res) => {
+    try {
+      const row = cleanDirectoryInput(req.body || {});
+      if (!row.name) return res.status(400).json({ error: "اسم الوكيل مطلوب" });
+      const { data, error } = await supabase.from("agents_directory").insert(row).select("*").single();
+      if (error) throw error;
+      logAdminActivity({ action_type: "agent_directory_added", target_model: "agents_directory", target_id: String(data.id), details: `إضافة وكيل إلى "وكلائنا": ${row.name}`, req }).catch(() => {});
+      res.json(data);
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.put("/api/admin/agents/directory/:id", async (req, res) => {
+    try {
+      const row = cleanDirectoryInput(req.body || {});
+      if (!row.name) return res.status(400).json({ error: "اسم الوكيل مطلوب" });
+      const { data, error } = await supabase.from("agents_directory").update({ ...row, updated_at: new Date().toISOString() }).eq("id", req.params.id).select("*").maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ error: "الوكيل غير موجود" });
+      logAdminActivity({ action_type: "agent_directory_updated", target_model: "agents_directory", target_id: String(data.id), details: `تعديل وكيل في "وكلائنا": ${row.name}`, req }).catch(() => {});
+      res.json(data);
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.delete("/api/admin/agents/directory/:id", async (req, res) => {
+    try {
+      const { data, error } = await supabase.from("agents_directory").delete().eq("id", req.params.id).select("id, name").maybeSingle();
+      if (error) throw error;
+      if (!data) return res.status(404).json({ error: "الوكيل غير موجود" });
+      logAdminActivity({ action_type: "agent_directory_deleted", target_model: "agents_directory", target_id: String(data.id), details: `حذف وكيل من "وكلائنا": ${data.name}`, req }).catch(() => {});
+      res.json({ success: true });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.get("/api/admin/identity/pending-count", async (req, res) => {
+    try { res.json({ count: await storeCore.identityPendingCount() }); } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.get("/api/admin/identity/requests", async (req, res) => {
+    try { res.json(await storeCore.listIdentityRequests(String(req.query.status || "pending"))); } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.get("/api/admin/identity/requests/:id/image/:side", async (req, res) => {
+    try {
+      if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
+      const side = req.params.side;
+      if (side !== "front" && side !== "back") return res.status(400).json({ error: "جهة غير صحيحة" });
+      const img = await storeCore.downloadIdentityImage(req.params.id, side);
+      if (!img) return res.status(404).json({ error: "الصورة غير موجودة" });
+      res.setHeader("Content-Type", img.mime);
+      res.setHeader("Cache-Control", "private, no-store");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.send(img.buf);
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.post("/api/admin/identity/requests/:id/approve", async (req, res) => {
+    try {
+      if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
+      const r = await storeCore.approveIdentity(req.params.id, adminIdentity(req));
+      notifyIdentityResult(r.userId, true).catch(() => {});
+      logAdminActivity({ action_type: "identity_approved", target_model: "identity_verifications", target_id: String(req.params.id), details: `قبول توثيق هوية المستخدم #${r.userId}`, req }).catch(() => {});
+      res.json({ success: true });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.post("/api/admin/identity/requests/:id/reject", async (req, res) => {
+    try {
+      if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
+      const r = await storeCore.rejectIdentity(req.params.id, String(req.body?.reason || ""), adminIdentity(req));
+      notifyIdentityResult(r.userId, false, r.reason).catch(() => {});
+      logAdminActivity({ action_type: "identity_rejected", target_model: "identity_verifications", target_id: String(req.params.id), details: `رفض توثيق هوية المستخدم #${r.userId}: ${r.reason}`, req }).catch(() => {});
+      res.json({ success: true });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // [PHASE-2] محرك قواعد الخصم — إدارة القواعد + أدوات اختيار النطاق + تعديل الربح بالجملة
+  // ═══════════════════════════════════════════════════════════════════════════
+  const DISCOUNT_PRODUCT_COLS = "id, name, price, price_per_unit, store_type, default_profit, subcategory_id, sub_sub_category_id, category_id, markup_type, markup_value";
+
+  // منتجات نطاق واحد (all | category | subcategory | sub_sub_category | product) — مع ترقيم صفحات كامل
+  async function fetchProductsForScope(scopeType: string, scopeId: any): Promise<any[]> {
+    let subIds: any[] | null = null;
+    if (scopeType === "category") {
+      const { data: subs, error } = await supabase.from("subcategories").select("id").eq("category_id", scopeId);
+      if (error) throw error;
+      subIds = (subs || []).map((x: any) => x.id);
+      if (subIds.length === 0) return [];
+    }
+    const rows = await fetchAllRowsPaged((from, to) => {
+      let q = supabase.from("products").select(DISCOUNT_PRODUCT_COLS + ", subcategories(category_id)");
+      if (scopeType === "product") q = q.eq("id", scopeId);
+      else if (scopeType === "sub_sub_category") q = q.eq("sub_sub_category_id", scopeId);
+      else if (scopeType === "subcategory") q = q.eq("subcategory_id", scopeId);
+      else if (scopeType === "category") q = q.in("subcategory_id", subIds as any[]);
+      return q.order("id", { ascending: true }).range(from, to);
+    });
+    return rows as any[];
+  }
+
+  async function fetchProductsForScopes(scopes: { scope_type: string; scope_id: any }[]): Promise<any[]> {
+    if (scopes.some(sc => sc.scope_type === "all")) return fetchProductsForScope("all", null);
+    const map = new Map<string, any>();
+    for (const sc of scopes) {
+      const rows = await fetchProductsForScope(sc.scope_type, sc.scope_id);
+      for (const r of rows) map.set(String(r.id), r);
+    }
+    return [...map.values()];
+  }
+
+  async function discountProductNames(rules: { scope_type: string; scope_id: any }[]): Promise<Record<string, string>> {
+    const ids = rules.filter(r => r.scope_type === "product").map(r => r.scope_id);
+    if (ids.length === 0) return {};
+    const { data } = await supabase.from("products").select("id, name").in("id", ids);
+    const out: Record<string, string> = {};
+    (data || []).forEach((p: any) => { out[String(p.id)] = p.name; });
+    return out;
+  }
+
+  const isDiscountOwner = (t: any) => ["rank", "vip", "api_global", "api_user", "user"].includes(t);
+  // [USER-RULES] معرّف المالك: رتبة أو مستخدم موجود فعلاً، أو null للمالكين العامين
+  const resolveDiscountOwnerId = async (ownerType: string, raw: any): Promise<{ id: number | null; error?: string }> => {
+    if (ownerType === "vip" || ownerType === "api_global") return { id: null };
+    if (!isValidId(raw)) return { id: null, error: ownerType === "rank" ? "معرف الرتبة غير صحيح" : "معرف المستخدم غير صحيح" };
+    const id = Number(raw);
+    if (ownerType !== "rank") {
+      const { data: u } = await supabase.from("users").select("id").eq("id", id).maybeSingle();
+      if (!u) return { id: null, error: "المستخدم غير موجود" };
+    }
+    return { id };
+  };
+
+  app.get("/api/admin/discount-rules", async (req, res) => {
+    try {
+      const ownerType = String(req.query.owner_type || "");
+      if (!isDiscountOwner(ownerType)) return res.status(400).json({ error: "نوع المالك غير صحيح" });
+      const own = await resolveDiscountOwnerId(ownerType, req.query.owner_id);
+      if (own.error) return res.status(400).json({ error: own.error });
+      const ownerId = own.id;
+      const rules = await loadDiscountRules(supabase, ownerType as any, ownerId);
+      res.json({ rules, product_names: await discountProductNames(rules) });
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  // استبدال كامل لمجموعة قواعد مالك واحد (رتبة | vip | api_global) + تحذير خسارة لكل قاعدة تنزل بالسعر تحت التكلفة
+  app.put("/api/admin/discount-rules", async (req, res) => {
+    try {
+      const ownerType = String(req.body?.owner_type || "");
+      if (!isDiscountOwner(ownerType)) return res.status(400).json({ error: "نوع المالك غير صحيح" });
+      const own = await resolveDiscountOwnerId(ownerType, req.body?.owner_id);
+      if (own.error) return res.status(400).json({ error: own.error });
+      const ownerId = own.id;
+      const r = await storeCore.saveDiscountRules(ownerType as any, ownerId, req.body?.items);
+      logAdminActivity({ action_type: "discount_rules_updated", target_model: "discount_rules", target_id: `${ownerType}:${ownerId ?? "-"}`, details: `تحديث قواعد الخصم (${ownerType}${ownerId ? " #" + ownerId : ""}) — ${r.rules.length} قاعدة`, req }).catch(() => {});
+      res.json({ success: true, ...r });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  // شجرة الأقسام لواجهة اختيار النطاق (المنتجات تُبحث عبر discount-scope-search لكثرتها)
+  app.get("/api/admin/discount-scope-tree", async (req, res) => {
+    try {
+      const [cats, subs, subsubs] = await Promise.all([
+        fetchAllRowsPaged((f, t) => supabase.from("categories").select("id, name").order("id").range(f, t)),
+        fetchAllRowsPaged((f, t) => supabase.from("subcategories").select("id, name, category_id").order("id").range(f, t)),
+        fetchAllRowsPaged((f, t) => supabase.from("sub_sub_categories").select("id, name, subcategory_id").order("id").range(f, t)),
+      ]);
+      res.json({ categories: cats, subcategories: subs, sub_sub_categories: subsubs });
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  app.get("/api/admin/discount-scope-search", async (req, res) => {
+    try {
+      const q = String(req.query.q || "").trim().slice(0, 60).replace(/[%_,()]/g, "");
+      if (q.length < 2) return res.json([]);
+      const { data, error } = await supabase.from("products").select("id, name, subcategory_id").ilike("name", `%${q}%`).order("id").limit(40);
+      if (error) throw error;
+      res.json(data || []);
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  // ─── تعديل نسبة الربح بالجملة (معاينة ثم تأكيد) — المنطق في storeCore.ts ───
+  app.post("/api/admin/products/bulk-profit/preview", adminAuth, async (req, res) => {
+    try { res.json(await storeCore.bulkProfitPreview(req.body)); } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.post("/api/admin/products/bulk-profit/apply", adminAuth, async (req, res) => {
+    try {
+      const r = await storeCore.bulkProfitApply(req.body, req.body?.expected_count);
+      logAdminActivity({ action_type: "products_bulk_profit", target_model: "products", target_id: "bulk", details: `تعديل نسبة الربح (${r.op} ${r.type}=${r.value}) على ${r.updated} منتج`, req }).catch(() => {});
+      res.json({ success: true, updated: r.updated, failed: r.failed });
+    } catch (e: any) { coreFail(res, e, req); }
+  });
+
+  app.post("/api/admin/ranks/recalc", async (req, res) => {
+    try {
+      const { data, error } = await supabase.rpc("recalc_all_user_ranks");
+      if (error) throw error;
+      res.json({ success: true, users: data });
+    } catch (e: any) { safeError(res, e, undefined, req); }
+  });
+
+  // منح رتبة يدوياً لمستخدم (rankId=null يلغي المنح اليدوي ويعود للحساب التلقائي)
+  app.post("/api/admin/users/:id/rank", requirePermission("users", "edit"), async (req, res) => {
+    try {
+      if (!isValidId(req.params.id)) return res.status(400).json({ error: "معرف غير صحيح" });
+      const { rankId } = req.body || {};
+      let manualRankId: number | null = null;
+      if (rankId !== null && rankId !== undefined && rankId !== "") {
+        if (!isValidId(rankId)) return res.status(400).json({ error: "معرف الرتبة غير صحيح" });
+        const { data: rank } = await supabase.from("ranks").select("id, name, is_active").eq("id", rankId).maybeSingle();
+        if (!rank) return res.status(404).json({ error: "الرتبة غير موجودة" });
+        if (!rank.is_active) return res.status(400).json({ error: "لا يمكن منح رتبة معطّلة" });
+        manualRankId = Number(rank.id);
+      }
+      const { data: userRow } = await supabase.from("users").select("id, name").eq("id", req.params.id).maybeSingle();
+      if (!userRow) return res.status(404).json({ error: "المستخدم غير موجود" });
+      const { error: updErr } = await supabase.from("users").update({ manual_rank_id: manualRankId }).eq("id", req.params.id);
+      if (updErr) throw updErr;
+      // التريغر يعيد الحساب تلقائياً، ونستدعي الدالة صراحة لضمان النتيجة الفورية
+      const { data: finalRankId } = await supabase.rpc("recalc_user_rank", { p_user_id: Number(req.params.id) });
+      const { data: finalRank } = finalRankId ? await supabase.from("ranks").select(RANK_COLS).eq("id", finalRankId).maybeSingle() : { data: null };
+      logAdminActivity({ action_type: "user_rank_granted", target_model: "users", target_id: String(userRow.id), details: manualRankId ? `منح رتبة "${finalRank?.name || manualRankId}" للمستخدم ${userRow.name} (#${userRow.id})` : `إلغاء الرتبة اليدوية للمستخدم ${userRow.name} (#${userRow.id})`, req }).catch(() => {});
+      res.json({ success: true, rank_id: finalRankId ?? null, manual_rank_id: manualRankId, rank: finalRank || null });
+    } catch (e: any) { safeError(res, e, undefined, req); }
   });
 
   // تفاصيل مستخدم واحد (للأدمن)
@@ -10954,7 +12046,7 @@ ${userContext}
   app.get("/api/admin/analytics/filters", async (req, res) => {
     try {
       const { data: categories } = await supabase.from("categories").select("id, name").order("order_index");
-      const { data: providersRaw } = await supabase.from("products").select("provider_id").not("provider_id", "is", null);
+      const providersRaw = await fetchAllRowsPaged((f, t) => supabase.from("products").select("provider_id").not("provider_id", "is", null).order("id").range(f, t));
       const providerIds = Array.from(new Set((providersRaw || []).map((p: any) => p.provider_id).filter(Boolean)));
       res.json({
         categories: categories || [],
@@ -11071,7 +12163,7 @@ ${userContext}
         .from("orders")
         .select(`
           *,
-          users(id, name, email, phone, avatar_url, is_vip, is_banned, is_blocked, blocked_until, balance),
+          users(id, name, email, phone, avatar_url, is_vip, is_banned, is_blocked, blocked_until, balance, identity_verified),
           order_items(
             *,
             products(
@@ -11130,6 +12222,7 @@ ${userContext}
         return {
           ...order,
           user_name: order.users?.name || "مستخدم محذوف",
+          user_identity_verified: !!order.users?.identity_verified,
           user_email: order.users?.email || "—",
           user_phone: order.users?.phone || "—",
           user_db_id: order.users?.id || order.user_id,
@@ -11362,13 +12455,24 @@ ${responseText}`);
           const orderUuid = generateUUIDv4();
 
           let apiRes: any;
-          if (approveProvider.provider_type === "megaapi") {
+          if (approveProvider.provider_type === "canboso") {
+            const extraFields: Record<string, any> = {};
+            const parsedAll = { ...itemExtraParsed, ...metaParsed };
+            if (parsedAll?.customer_email || parsedAll?.email) extraFields.customer_email = parsedAll.customer_email || parsedAll.email;
+            if (playerId && playerId.trim()) extraFields.customer_accounts = [playerId.trim()];
+            if (parsedAll?.slot_months) extraFields.slot_months = Number(parsedAll.slot_months);
+            const cbRes = await canbosoCreateOrder(approveProvider.base_url, approveProvider.api_token, String(product.external_id).trim(), qty, extraFields);
+            apiRes = (cbRes?.success === true && cbRes?.order?.orderCode)
+              ? { status: "OK", data: { order_id: cbRes.order.orderCode, status: cbRes.order.status, replay_api: Array.isArray(cbRes?.delivery?.codes) ? cbRes.delivery.codes : [] } }
+              : { status: "FAIL", message: cbRes?.message || "لا يوجد رد من المزود" };
+          } else if (approveProvider.provider_type === "megaapi") {
             const megaFields = buildMegaApiOrderFields(product, { ...itemExtraParsed, ...metaParsed, playerId });
             console.log(`[ADMIN APPROVE][${approveProvider.name}] (megaapi) Sending: ext_id=${product.external_id} | qty=${qty} | fields=${JSON.stringify(megaFields)} | uuid=${orderUuid}`);
             const megaRes = await megaApiCreateOrder(approveProvider.base_url, approveProvider.api_token, String(product.external_id).trim(), qty, megaFields, orderUuid);
             // تحويل غلاف Fast API ({error,message,data}) لنفس شكل {status:"OK"/غيره, data, message} المستخدم أدناه
-            apiRes = megaRes?.error === true
-              ? { status: "FAIL", message: megaRes?.message }
+            const megaFailed = !megaRes || ((megaRes.error === true || megaRes.err === true) && !megaRes?.data?.order_number);
+            apiRes = megaFailed
+              ? { status: "FAIL", message: megaRes?.message || "لا يوجد رد من المزود (تحقق من الاتصال/الرابط)" }
               : { status: "OK", data: { order_id: megaRes?.data?.order_number, status: megaRes?.data?.status, replay_api: [] } };
           } else {
           const approveExtraParams = buildProviderExtraParams(product, { ...itemExtraParsed, ...metaParsed });
@@ -11381,7 +12485,9 @@ ${responseText}`);
             qty,
             playerId,
             orderUuid,
-            approveExtraParams
+            approveExtraParams,
+            approveProvider.order_method || "POST",
+            approveProvider.id
           );
           }
 
@@ -11520,13 +12626,14 @@ ${responseText}`);
     try {
       const { data, error } = await supabase
         .from("transactions")
-        .select("*, users(id, name, email, phone), payment_methods(name)")
+        .select("*, users(id, name, email, phone, identity_verified), payment_methods(name)")
         .order("created_at", { ascending: false });
       if (error) throw error;
       // flatten user info
       const enriched = (data || []).map((t: any) => ({
         ...t,
         user_name: t.users?.name || "—",
+        user_identity_verified: !!t.users?.identity_verified,
         user_email: t.users?.email || "—",
         user_phone: t.users?.phone || "—",
         user_db_id: t.users?.id || t.user_id,
@@ -11688,6 +12795,7 @@ ${responseText}`);
           transaction_id: inv.transaction_id,
           user_id: inv.user_id,
           user_name: inv.users?.name || "—",
+          user_identity_verified: !!inv.users?.identity_verified,
           user_email: inv.users?.email || "—",
           user_db_id: inv.users?.id || inv.user_id,
           payment_method_id: inv.payment_method_id,
@@ -11709,7 +12817,7 @@ ${responseText}`);
         const rawStatusForQuery = statusFilter === "expired" ? "pending" : statusFilter;
         const { data, error } = await supabase
           .from("shamcash_invoices")
-          .select("*, users(id, name, email, phone), payment_methods(name)")
+          .select("*, users(id, name, email, phone, identity_verified), payment_methods(name)")
           .eq("status", rawStatusForQuery)
           .order("created_at", { ascending: false })
           .limit(300);
@@ -11721,7 +12829,7 @@ ${responseText}`);
 
       const { data, error } = await supabase
         .from("shamcash_invoices")
-        .select("*, users(id, name, email, phone), payment_methods(name)")
+        .select("*, users(id, name, email, phone, identity_verified), payment_methods(name)")
         .order("created_at", { ascending: false })
         .range(offset, offset + limit - 1);
       if (error) throw error;
@@ -11739,15 +12847,15 @@ ${responseText}`);
     try {
       const { data: inv, error: invErr } = await supabase.from("shamcash_invoices").select("*").eq("id", req.params.id).single();
       if (invErr || !inv) return res.status(404).json({ error: "الفاتورة غير موجودة" });
-      if (inv.status !== "pending") {
-        const map: Record<string, string> = { paid: "هذه الفاتورة مقبولة بالفعل.", expired: "انتهت صلاحية هذه الفاتورة.", cancelled: "تم إلغاء هذه الفاتورة." };
+      // [INVOICES] الأدمن يقدر يقبل أي فاتورة لم تُعالَج بعد (معلّقة أو منتهية الصلاحية بالزمن) —
+      // مثلاً المستخدم دفع فعلاً لكن تأخّر بالتحقق حتى انتهت المهلة.
+      if (inv.status !== "pending" && inv.status !== "expired") {
+        const map: Record<string, string> = { paid: "هذه الفاتورة مقبولة بالفعل.", cancelled: "تم إلغاء هذه الفاتورة.", rejected: "تم رفض هذه الفاتورة." };
         return res.status(409).json({ error: map[inv.status] || "حالة الفاتورة لا تسمح بالقبول" });
       }
-      if (inv.expires_at && new Date(inv.expires_at).getTime() < Date.now()) {
-        await supabase.from("shamcash_invoices").update({ status: "expired", updated_at: new Date().toISOString() }).eq("id", inv.id);
-        await supabase.from("transactions").delete().eq("id", inv.transaction_id).eq("status", "pending_verification");
-        return res.status(409).json({ error: "انتهت صلاحية هذه الفاتورة فعلياً — لا يمكن قبولها." });
-      }
+      const reservation = await ensureInvoiceReservation(inv);
+      if (!reservation) return res.status(409).json({ error: "عملية الشحن المرتبطة بهذه الفاتورة عولجت بالفعل." });
+      inv.transaction_id = reservation.txId;
 
       const { data: method } = await supabase.from("payment_methods")
         .select("name, currency_id, bonus_type, bonus_percent").eq("id", inv.payment_method_id).single();
@@ -11774,10 +12882,11 @@ ${responseText}`);
         .from("shamcash_invoices")
         .update({ status: "paid", updated_at: new Date().toISOString() })
         .eq("id", inv.id)
-        .eq("status", "pending")
+        .in("status", ["pending", "expired"])
         .select("id");
       if (casErr) throw casErr;
       if (!Array.isArray(casRows) || casRows.length === 0) {
+        if (reservation.created) await supabase.from("transactions").delete().eq("id", reservation.txId).eq("status", "pending_verification");
         return res.status(409).json({ error: "تمت معالجة هذه الفاتورة بالفعل من قبل" });
       }
 
@@ -11852,16 +12961,19 @@ ${responseText}`);
     try {
       const { data: inv, error: invErr } = await supabase.from("shamcash_invoices").select("*").eq("id", req.params.id).single();
       if (invErr || !inv) return res.status(404).json({ error: "الفاتورة غير موجودة" });
-      if (inv.status !== "pending") {
-        const map: Record<string, string> = { paid: "هذه الفاتورة مقبولة بالفعل.", expired: "انتهت صلاحية هذه الفاتورة.", cancelled: "تم إلغاء هذه الفاتورة.", rejected: "تم رفض هذه الفاتورة بالفعل." };
-        return res.status(409).json({ error: map[inv.status] || "حالة الفاتورة لا تسمح بالرفض" });
+      // [INVOICES] mode=cancel → إلغاء الفاتورة (cancelled) + إلغاؤها لدى المزوّد إن أمكن، وإلا رفض (rejected).
+      // يعمل على الفواتير المعلّقة والمنتهية بالزمن التي لم تُعالَج بعد.
+      const isCancel = req.body?.mode === "cancel";
+      if (inv.status !== "pending" && inv.status !== "expired") {
+        const map: Record<string, string> = { paid: "هذه الفاتورة مقبولة بالفعل.", cancelled: "تم إلغاء هذه الفاتورة.", rejected: "تم رفض هذه الفاتورة بالفعل." };
+        return res.status(409).json({ error: map[inv.status] || "حالة الفاتورة لا تسمح بالإلغاء" });
       }
 
       const { data: casRows, error: casErr } = await supabase
         .from("shamcash_invoices")
-        .update({ status: "rejected", updated_at: new Date().toISOString() })
+        .update({ status: isCancel ? "cancelled" : "rejected", updated_at: new Date().toISOString() })
         .eq("id", inv.id)
-        .eq("status", "pending")
+        .in("status", ["pending", "expired"])
         .select("id");
       if (casErr) throw casErr;
       if (!Array.isArray(casRows) || casRows.length === 0) {
@@ -11872,8 +12984,13 @@ ${responseText}`);
         await supabase.from("transactions").delete().eq("id", inv.transaction_id).eq("status", "pending_verification");
       }
 
-      await logAdminActivity({ action_type: "invoice_rejected", target_model: "shamcash_invoices", target_id: String(inv.id), details: `تم رفض فاتورة ${GATEWAY_LABEL_AR[(inv.gateway_code || "shamcash") as GatewayCode]} رقم ${inv.invoice_number}`, req });
-      sendTelegramToUser(inv.user_id, `❌ تم رفض فاتورة ${GATEWAY_LABEL_AR[(inv.gateway_code || "shamcash") as GatewayCode]} رقم ${inv.invoice_number}. تواصل مع الدعم إن كنت قد أتممت الدفع فعلياً.`);
+      const gwLabel = GATEWAY_LABEL_AR[(inv.gateway_code || "shamcash") as GatewayCode];
+      if (isCancel && inv.status === "pending" && !String(inv.invoice_number || "").startsWith("AUTO-")) {
+        // أفضل محاولة: إلغاء الفاتورة لدى المزوّد حتى لا يُدفع عليها لاحقاً — الإلغاء المحلي تم بكل الأحوال
+        try { await cancelShamCashInvoice((inv.gateway_code || "shamcash") as GatewayCode, inv.invoice_number); } catch {}
+      }
+      await logAdminActivity({ action_type: isCancel ? "invoice_cancelled" : "invoice_rejected", target_model: "shamcash_invoices", target_id: String(inv.id), details: `تم ${isCancel ? "إلغاء" : "رفض"} فاتورة ${gwLabel} رقم ${inv.invoice_number}`, req });
+      sendTelegramToUser(inv.user_id, `❌ تم ${isCancel ? "إلغاء" : "رفض"} فاتورة ${gwLabel} رقم ${inv.invoice_number} من قبل الإدارة. تواصل مع الدعم إن كنت قد أتممت الدفع فعلياً.`);
 
       res.json({ success: true });
     } catch (e: any) {
@@ -12087,7 +13204,7 @@ ${responseText}`);
 
   app.post("/api/admin/payment-methods", async (req, res) => {
     try {
-      const { name, image_url, wallet_address, qr_enabled, qr_always_open, instructions, description, min_amount, active, method_type, api_account, payment_currency, custom_fields, bonus_type, bonus_percent, bonus_visible } = req.body;
+      const { name, image_url, wallet_address, qr_enabled, qr_always_open, qr_mode, qr_image_url, requires_identity, instructions, description, min_amount, active, method_type, api_account, payment_currency, custom_fields, bonus_type, bonus_percent, bonus_visible } = req.body;
       let { currency_id } = req.body;
 
       const normalizedBonusType = ["commission", "bonus"].includes(bonus_type) ? bonus_type : null;
@@ -12128,7 +13245,15 @@ ${responseText}`);
         return res.status(400).json({ error: "رابط الصورة غير صحيح" });
       }
 
+      // [PHASE-1] مصدر الـ QR: auto (توليد من العنوان) أو image (صورة مرفوعة) — تحقق من السيرفر
+      if (qr_image_url && !isValidUrl(qr_image_url)) {
+        return res.status(400).json({ error: "رابط صورة QR غير صحيح" });
+      }
+      const normQrImage = qr_image_url ? String(qr_image_url) : null;
+      const normQrMode = (qr_mode === "image" && normQrImage) ? "image" : "auto";
+
       const { data, error } = await supabase.from("payment_methods").insert({
+        qr_mode: normQrMode, qr_image_url: normQrImage, requires_identity: !!requires_identity,
         name, image_url, wallet_address, instructions, description: description || null, min_amount: isNaN(normalizedMinAmount) ? 0 : normalizedMinAmount, active,
         qr_enabled: !!qr_enabled && !!String(wallet_address || "").trim(),
         qr_always_open: !!qr_always_open && !!qr_enabled && !!String(wallet_address || "").trim(),
@@ -12600,6 +13725,54 @@ ${responseText}`);
     }
   });
 
+  // تعديل نسبة/مبلغ الربح (markup) دفعة واحدة على كل منتجات أقسام رئيسية و/أو فرعية مختارة —
+  // إجراء سريع من لوحة التحكم. يُطبَّق فقط على منتجات store_type="external_api" (المنتجات
+  // المرتبطة بمزوّد خارجي) لأنها الوحيدة التي تملك أساس تكلفة (price_per_unit) تُحسب النسبة عليه؛
+  // يعاد حساب السعر النهائي فوراً لكل منتج بنفس منطق التعديل الفردي أعلاه.
+  app.post("/api/admin/products/bulk-margin", adminAuth, async (req, res) => {
+    try {
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      const markupType = req.body?.markup_type === "fixed" ? "fixed" : "percent";
+      const markupValue = parseFloat(String(req.body?.markup_value));
+      if (!items.length) return res.status(400).json({ error: "يرجى اختيار قسم واحد على الأقل" });
+      if (isNaN(markupValue)) return res.status(400).json({ error: "قيمة الربح غير صحيحة" });
+
+      const categoryIds = items.filter((it: any) => it?.category_type === "category").map((it: any) => it.category_id);
+      const directSubIds = items.filter((it: any) => it?.category_type === "subcategory").map((it: any) => it.category_id);
+
+      let subcategoryIds: any[] = [...directSubIds];
+      if (categoryIds.length > 0) {
+        const { data: subs, error: subErr } = await supabase.from("subcategories").select("id").in("category_id", categoryIds);
+        if (subErr) throw subErr;
+        subcategoryIds.push(...(subs || []).map((s: any) => s.id));
+      }
+      subcategoryIds = [...new Set(subcategoryIds)];
+      if (subcategoryIds.length === 0) return res.status(400).json({ error: "لا توجد أقسام فرعية ضمن النطاق المختار" });
+
+      const products = await fetchAllRowsPaged((f, t) => supabase
+        .from("products").select("id, price_per_unit, store_type").in("subcategory_id", subcategoryIds).order("id").range(f, t));
+
+      const apiProducts = (products || []).filter((p: any) => p.store_type === "external_api");
+      let updated = 0;
+      for (const p of apiProducts) {
+        const basePrice = parseFloat(String(p.price_per_unit)) || 0;
+        const updateData: any = { markup_type: markupType, markup_value: markupValue };
+        if (basePrice > 0) {
+          updateData.price = markupType === "fixed"
+            ? +(basePrice + markupValue).toFixed(6)
+            : +(basePrice * (1 + markupValue / 100)).toFixed(6);
+        }
+        const { error: updErr } = await supabase.from("products").update(updateData).eq("id", p.id);
+        if (!updErr) updated++;
+      }
+
+      logAdminActivity({ action_type: "products_bulk_margin", target_model: "products", target_id: subcategoryIds.join(","), details: `تعديل نسبة الربح (${markupType}=${markupValue}) على ${updated} منتج ضمن ${subcategoryIds.length} قسم فرعي`, req }).catch(() => {});
+      res.json({ success: true, updated, skipped: (products || []).length - apiProducts.length, subcategories: subcategoryIds.length });
+    } catch (e: any) {
+      safeError(res, e, undefined, req);
+    }
+  });
+
   // ════════════════════════════════════════════════════════════════
   // نظام "التحقق من اسم اللاعب" (Name Verification) — قابل للتوسع لعدة ألعاب
   // ════════════════════════════════════════════════════════════════
@@ -12868,22 +14041,16 @@ ${responseText}`);
    */
   app.get("/api/admin/name-verification/bulk-candidates", adminAuth, async (req, res) => {
     try {
-      let { data, error } = await supabase
-        .from("products")
-        .select("id,name,image_url,available,requires_input,custom_fields,category_id,subcategory_id,sub_sub_category_id,name_verification_enabled,name_verification_game,name_verification_region,order_index,subcategories(name,category_id,categories(name))")
-        .order("order_index", { ascending: true })
-        .order("id", { ascending: true });
-
-      // عمود order_index قد لا يكون موجوداً في قواعد بيانات لم تُطبَّق عليها الترحيلات بعد
-      if (error && (error as any).code === "42703") {
-        const fallback = await supabase
-          .from("products")
-          .select("id,name,image_url,available,requires_input,custom_fields,category_id,subcategory_id,sub_sub_category_id,name_verification_enabled,name_verification_game,name_verification_region,subcategories(name,category_id,categories(name))")
-          .order("id", { ascending: true });
-        data = fallback.data as any;
-        error = fallback.error;
+      const NV_COLS = "id,name,image_url,available,requires_input,custom_fields,category_id,subcategory_id,sub_sub_category_id,name_verification_enabled,name_verification_game,name_verification_region,order_index,subcategories(name,category_id,categories(name))";
+      let data: any[];
+      try {
+        data = await fetchAllRowsPaged((f, t) => supabase.from("products").select(NV_COLS)
+          .order("order_index", { ascending: true }).order("id", { ascending: true }).range(f, t));
+      } catch (err: any) {
+        // عمود order_index قد لا يكون موجوداً في قواعد بيانات لم تُطبَّق عليها الترحيلات بعد
+        if (err?.code !== "42703") throw err;
+        data = await fetchAllRowsPaged((f, t) => supabase.from("products").select(NV_COLS).order("id", { ascending: true }).range(f, t));
       }
-      if (error) throw error;
 
       // sub_sub_categories جدول منفصل بلا علاقة nested تلقائية مع products، فنجلب أسماءه دفعة واحدة
       // ونربطها يدوياً بـ sub_sub_category_id — يلزم لعرض المستوى الثالث (فرع فرعي) في شاشة الاختيار الجماعي
@@ -13468,7 +14635,7 @@ ${responseText}`);
 
   app.patch("/api/admin/payment-methods/:id", async (req, res) => {
     try {
-      const { name, image_url, wallet_address, qr_enabled, qr_always_open, min_amount, instructions, description, custom_fields, currency_id, payment_currency, method_type, bonus_type, bonus_percent, bonus_visible } = req.body;
+      const { name, image_url, wallet_address, qr_enabled, qr_always_open, qr_mode, qr_image_url, requires_identity, min_amount, instructions, description, custom_fields, currency_id, payment_currency, method_type, bonus_type, bonus_percent, bonus_visible } = req.body;
       // [SECURITY FIX] نفس الإصلاح المطبَّق على مسار الإنشاء
       if (image_url !== undefined && image_url && !isValidUrl(image_url)) {
         return res.status(400).json({ error: "رابط الصورة غير صحيح" });
@@ -13479,6 +14646,16 @@ ${responseText}`);
       if (wallet_address !== undefined) updateData.wallet_address = wallet_address;
       if (qr_enabled !== undefined) updateData.qr_enabled = !!qr_enabled;
       if (qr_always_open !== undefined) updateData.qr_always_open = !!qr_always_open;
+      if (requires_identity !== undefined) updateData.requires_identity = !!requires_identity; // [PHASE-3]
+      // [PHASE-1] مصدر الـ QR (auto | image) — التحقق من السيرفر
+      if (qr_mode !== undefined || qr_image_url !== undefined) {
+        if (qr_image_url && !isValidUrl(qr_image_url)) {
+          return res.status(400).json({ error: "رابط صورة QR غير صحيح" });
+        }
+        const imgUrl = qr_image_url ? String(qr_image_url) : null;
+        if (qr_image_url !== undefined) updateData.qr_image_url = imgUrl;
+        if (qr_mode !== undefined) updateData.qr_mode = (qr_mode === "image" && imgUrl) ? "image" : "auto";
+      }
       // لا معنى لتفعيل QR (أو جعله مفتوحاً دائماً) بدون عنوان محفظة
       if (wallet_address !== undefined && !String(wallet_address || "").trim()) { updateData.qr_enabled = false; updateData.qr_always_open = false; }
       // "القفل المفتوح دائماً" غير منطقي بدون تفعيل QR أصلاً
@@ -13876,11 +15053,20 @@ ${responseText}`);
         "prod_columns_desktop", "prod_columns_mobile", "prod_image_ratio",
         "pay_columns_desktop", "pay_columns_mobile", "pay_image_ratio",
         "checkout_mode", "default_home_mode", "loading_spinner_type", "item_card_style", "search_enabled",
+        "marquee_enabled", "marquee_text",
         "font_scale", "font_size_cat", "font_size_sub", "font_size_subsub", "font_size_prod", "font_size_pay",
+        "element_colors",
+        "category_search_enabled", "floating_support_enabled", "floating_social_enabled", "social_links", "bottom_nav_style", "header_style", "store_name", "ui_style",
       ];
       const payload: any = { id: 1, updated_at: new Date().toISOString() };
       for (const key of allowed) if (req.body[key] !== undefined) payload[key] = req.body[key];
       if (payload.search_enabled !== undefined) payload.search_enabled = !!payload.search_enabled;
+      // [PHASE-1] الشريط النصي المتحرك بالصفحة الرئيسية
+      if (payload.marquee_enabled !== undefined) payload.marquee_enabled = !!payload.marquee_enabled;
+      if (payload.marquee_text !== undefined) {
+        if (typeof payload.marquee_text !== "string") return res.status(400).json({ error: "نص الشريط غير صحيح" });
+        payload.marquee_text = payload.marquee_text.trim().slice(0, 2000);
+      }
 
       if (payload.font_scale !== undefined) {
         const fs = Number(payload.font_scale);
@@ -13896,6 +15082,48 @@ ${responseText}`);
           return res.status(400).json({ error: "حجم خط غير صحيح" });
         }
         payload[k] = v;
+      }
+
+      // ألوان مخصصة لعناصر محددة: مفاتيح معروفة فقط + hex صالح (يُحذف أي عنصر بلا لون)
+      if (payload.element_colors !== undefined) {
+        const ALLOWED_COLOR_KEYS = ["cat-name", "sub-name", "subsub-name", "prod-name", "pay-name", "prod-price", "balance", "title"];
+        const src = payload.element_colors && typeof payload.element_colors === "object" && !Array.isArray(payload.element_colors) ? payload.element_colors : {};
+        const clean: Record<string, string> = {};
+        for (const k of ALLOWED_COLOR_KEYS) {
+          const v = src[k];
+          if (v === undefined || v === null || v === "") continue;
+          if (typeof v !== "string" || !/^#[0-9A-Fa-f]{6}$/.test(v)) return res.status(400).json({ error: "صيغة اللون غير صحيحة" });
+          clean[k] = v.toLowerCase();
+        }
+        payload.element_colors = clean;
+      }
+
+      for (const k of ["category_search_enabled", "floating_support_enabled", "floating_social_enabled"]) {
+        if (payload[k] !== undefined) payload[k] = !!payload[k];
+      }
+      if (payload.ui_style !== undefined && !["classic", "modern"].includes(payload.ui_style)) {
+        return res.status(400).json({ error: "الأسلوب العام غير صحيح" });
+      }
+      if (payload.header_style !== undefined && !["classic", "modern"].includes(payload.header_style)) {
+        return res.status(400).json({ error: "نمط الهيدر غير صحيح" });
+      }
+      if (payload.store_name !== undefined) payload.store_name = String(payload.store_name ?? "").trim().slice(0, 40);
+      if (payload.bottom_nav_style !== undefined && !["classic", "modern"].includes(payload.bottom_nav_style)) {
+        return res.status(400).json({ error: "نمط الأزرار السفلية غير صحيح" });
+      }
+      // روابط التواصل الاجتماعي: نوع معروف + رابط http(s) فقط (بحد أقصى 12)
+      if (payload.social_links !== undefined) {
+        const KINDS = ["facebook", "instagram", "telegram", "x", "tiktok", "youtube", "snapchat", "website", "other"];
+        if (!Array.isArray(payload.social_links) || payload.social_links.length > 12) return res.status(400).json({ error: "روابط التواصل غير صحيحة" });
+        const cleanLinks: { kind: string; url: string; label: string }[] = [];
+        for (const it of payload.social_links) {
+          const kind = String(it?.kind || "");
+          const url = String(it?.url || "").trim();
+          if (!url) continue;
+          if (!KINDS.includes(kind) || url.length > 500 || !/^https?:\/\/[^\s]+$/i.test(url)) return res.status(400).json({ error: "رابط تواصل غير صالح (يجب أن يبدأ بـ https://)" });
+          cleanLinks.push({ kind, url, label: String(it?.label || "").trim().slice(0, 40) });
+        }
+        payload.social_links = cleanLinks;
       }
 
       if (payload.theme_mode && !["light", "dark", "system"].includes(payload.theme_mode)) {
@@ -13998,7 +15226,8 @@ ${responseText}`);
 
       // Helper: safely delete multiple products by field
       const safeDeleteProductsBy = async (field: string, value: any) => {
-        const { data: prods } = await supabase.from("products").select("id").eq(field, value);
+        // [FIX-PAGINATION] كل المعرّفات صفحةً بعد صفحة (حدّ 1000) — وإلا يبقى جزء من المنتجات عند حذف قسم كبير
+        const prods = await fetchAllRowsPaged((f, t) => supabase.from("products").select("id").eq(field, value).order("id").range(f, t));
         if (!prods || prods.length === 0) return;
         for (const p of prods) await safeDeleteProduct(p.id);
       };
@@ -14035,7 +15264,7 @@ ${responseText}`);
           if (subsubs && subsubs.length > 0) {
             const subsubIds = subsubs.map((ss: any) => ss.id);
             await safeDeleteProductsByIds(
-              (await supabase.from("products").select("id").in("sub_sub_category_id", subsubIds)).data?.map((p: any) => p.id) || []
+              (await fetchAllRowsPaged((f, t) => supabase.from("products").select("id").in("sub_sub_category_id", subsubIds).order("id").range(f, t))).map((p: any) => p.id)
             );
             await supabase.from("sub_sub_categories").delete().in("id", subsubIds);
           }
@@ -14053,7 +15282,7 @@ ${responseText}`);
         if (subsubs && subsubs.length > 0) {
           const subsubIds = subsubs.map((ss: any) => ss.id);
           await safeDeleteProductsByIds(
-            (await supabase.from("products").select("id").in("sub_sub_category_id", subsubIds)).data?.map((p: any) => p.id) || []
+            (await fetchAllRowsPaged((f, t) => supabase.from("products").select("id").in("sub_sub_category_id", subsubIds).order("id").range(f, t))).map((p: any) => p.id)
           );
           await supabase.from("sub_sub_categories").delete().in("id", subsubIds);
         }
@@ -14998,6 +16227,10 @@ ${responseText}`);
 
           // دالة الجلب مع fallback
           const doCheck = async () => {
+            if (autoProvider.provider_type === "canboso") {
+              if (ahminixId) return await canbosoCheckOrder(autoProvider.base_url, autoProvider.api_token, ahminixId);
+              return null;
+            }
             if (autoProvider.provider_type === "megaapi") {
               // [MEGAAPI] المسار الوحيد الذي يُرجع أكواد التفعيل (codes) هو الفحص بالـ UUID
               if (ahminixUuid) return await megaApiCheckOrderByUuid(autoProvider.base_url, autoProvider.api_token, ahminixUuid);
@@ -15109,8 +16342,7 @@ ${responseText}`);
   // /clear-db و/import-db، وكان في السابق يقبل أي حساب أدمن مصادَق (حتى مسؤول ثانوي بلا صلاحيات).
   app.post("/api/admin/migrate/fix-default-account-key", requireMainAdmin, async (req, res) => {
     try {
-      const { data: products, error } = await supabase.from("products").select("id, custom_fields").eq("store_type", "quantities");
-      if (error) throw error;
+      const products = await fetchAllRowsPaged((f, t) => supabase.from("products").select("id, custom_fields").eq("store_type", "quantities").order("id").range(f, t));
       let updated = 0;
       for (const p of products || []) {
         if (!p.custom_fields) continue;
@@ -15184,18 +16416,30 @@ ${responseText}`);
     const provider = await getProvider(providerId);
     if (!provider) return { updated, unavailable, restored, errors };
 
-    const { data: dbProducts } = await supabase
-      .from("products")
-      .select("id, external_id, available, price, price_per_unit, min_quantity, max_quantity, package_values, package_type, markup_type, markup_value")
-      .eq("store_type", "external_api")
-      .eq("provider_id", providerId)
-      .not("external_id", "is", null);
+    // [FIX-PAGINATION] كان الاستعلام بلا ترقيم صفحات، فيُرجع PostgREST أول 1000 منتج فقط للمزوّد، وبالتالي
+    // لا تُحدَّث أسعار/توفر أي منتج بعد الألف تلقائياً. الآن تُجلب كل المنتجات صفحة بعد صفحة (1000 لكل صفحة).
+    let dbProducts: any[] = [];
+    try {
+      dbProducts = await fetchAllRowsPaged((f, t) => supabase
+        .from("products")
+        .select("id, external_id, available, price, price_per_unit, min_quantity, max_quantity, package_values, package_type, markup_type, markup_value")
+        .eq("store_type", "external_api")
+        .eq("provider_id", providerId)
+        .not("external_id", "is", null)
+        .order("id", { ascending: true })
+        .range(f, t));
+    } catch (e: any) {
+      console.error(`[AUTO-SYNC] فشل جلب منتجات المزوّد #${providerId}:`, e?.message || e);
+      return { updated, unavailable, restored, errors: errors + 1, errorMessage: String(e?.message || e) };
+    }
 
     if (!dbProducts?.length) return { updated, unavailable, restored, errors };
 
     let apiProducts: any[] = [];
     try {
-      apiProducts = provider.provider_type === "megaapi"
+      apiProducts = provider.provider_type === "canboso"
+        ? await canbosoGetProducts(provider.base_url, provider.api_token)
+        : provider.provider_type === "megaapi"
         ? await megaApiGetProducts(provider.base_url, provider.api_token)
         : await providerGetProducts(provider.base_url, provider.api_token);
     } catch (e: any) {
@@ -15614,6 +16858,12 @@ async function startBots(isHotRestart: boolean = false) {
         try {
           const data = query.data;
 
+        // [PHASE-BOTS] ميزات الموقع الجديدة (بادئة x:) — توثيق/خصومات/ربح/رتب/خيارات الدفع/الشريط
+        if (data?.startsWith("x:")) {
+          await adminExtras.handleCallback(query);
+          return;
+        }
+
         // --- محرك التنقل عبر Inline Keyboard: "menu:section:action:id:page" ---
         if (
           data?.startsWith("menu:") &&
@@ -15631,6 +16881,17 @@ async function startBots(isHotRestart: boolean = false) {
               await renderAdminMenu(adminBot!, chatId, newPath, query.message?.message_id);
             } else if (section === "__home__") {
               await renderAdminMenu(adminBot!, chatId, ["root"], query.message?.message_id);
+            } else if (section === "auto_bans" && action === "open") {
+              adminNavStack.set(chatId, ["root", "users", section]);
+              await adminExtras.openSection(section, chatId, query.message?.message_id);
+            } else if ((section === "identity" || section === "pricing_discounts" || section === "pricing_bulk" || section === "pricing_ranks") && action === "open") {
+              const needPerm = section === "identity" ? "manual_topup" : section === "pricing_ranks" ? "manage_rewards" : "manage_products";
+              if (!adminHasPermission(chatId, needPerm)) {
+                try { await adminBot!.answerCallbackQuery(query.id, { text: "⛔ لا تملك صلاحية هذا القسم", show_alert: true }); } catch {}
+                return;
+              }
+              adminNavStack.set(chatId, section === "identity" ? ["root", "users", section] : ["root", "pricing", section]);
+              await adminExtras.openSection(section, chatId, query.message?.message_id);
             } else if (section === "orders" && action === "open") {
               // فتح قسم الطلبات مباشرة على فلتر "قيد الانتظار" افتراضياً
               adminNavStack.set(chatId, ["root", "orders"]);
@@ -16457,14 +17718,12 @@ async function startBots(isHotRestart: boolean = false) {
           const txId = data.split("_")[2];
           const { data: tx } = await supabase.from("transactions").select("*").eq("id", txId).single();
           if (tx && tx.status === "pending") {
-            await supabase.from("transactions").update({ status: "approved" }).eq("id", txId);
-            await supabase.rpc("increment_balance", { user_id_param: tx.user_id, amount_param: tx.amount });
-            const { data: statsRowTgApprove } = await supabase.from("user_stats").select("total_recharge_sum").eq("user_id", tx.user_id).single();
-            await supabase.from("user_stats").update({ total_recharge_sum: Number(statsRowTgApprove?.total_recharge_sum || 0) + Number(tx.amount) }).eq("user_id", tx.user_id);
-
-            const { data: user } = await supabase.from("users").select("telegram_chat_id").eq("id", tx.user_id).single();
-            if (user?.telegram_chat_id) {
-              userBot?.sendMessage(user.telegram_chat_id, `✅ تم قبول طلب الشحن الخاص بك! تم إضافة ${tx.amount}$ لرصيدك.`);
+            const apr = await approveTransactionCore(txId);
+            if (!apr.ok) {
+              try { await adminBot!.answerCallbackQuery(query.id, { text: `⚠️ ${apr.error}`, show_alert: true }); } catch {}
+              await updateAllTrackedNotifications(adminBot!, "tx", txId, await buildTxNotificationSummary(txId));
+              clearTrackedNotification("tx", txId);
+              return;
             }
             const respSecondsTx = calcResponseTimeSeconds(tx.created_at);
             try { await adminBot!.answerCallbackQuery(query.id, { text: `✅ تم قبول العملية #TX${txId}${respSecondsTx !== null ? ` (⏱️ ${respSecondsTx} ثانية)` : ""}` }); } catch {}
@@ -16479,6 +17738,15 @@ async function startBots(isHotRestart: boolean = false) {
             try { await adminBot!.answerCallbackQuery(query.id, { text: "⚠️ هذه العملية تم البت فيها بالفعل.", show_alert: true }); } catch {}
             await updateAllTrackedNotifications(adminBot!, "tx", txId, await buildTxNotificationSummary(txId));
             clearTrackedNotification("tx", txId);
+          }
+        } else if (data?.startsWith("inv_ok_") || data?.startsWith("inv_x_")) {
+          // [INVOICES] قبول/إلغاء فاتورة من البوت — عبر نفس مسار لوحة التحكم
+          const isOk = data.startsWith("inv_ok_");
+          const invId = data.split("_")[2];
+          const r = await callInvoiceActionEndpoint(invId, isOk ? "approve" : "cancel");
+          try { await adminBot!.answerCallbackQuery(query.id, { text: r.success ? (isOk ? `✅ تم قبول الفاتورة${r.addedUsd ? ` وشحن ${r.addedUsd}$` : ""}` : "🚫 تم إلغاء الفاتورة") : `⚠️ ${r.error}`, show_alert: !r.success }); } catch {}
+          if (r.success && query.message) {
+            try { await renderPendingTransactions(adminBot!, query.message.chat.id, 0, query.message.message_id); } catch {}
           }
         } else if (data?.startsWith("reject_tx_")) {
           const txId = data.split("_")[2];
@@ -16525,13 +17793,8 @@ async function startBots(isHotRestart: boolean = false) {
             if (text === "تم") {
               const { data: tx } = await supabase.from("transactions").select("*").eq("id", txId).single();
               if (tx && tx.status === "pending") {
-                await supabase.from("transactions").update({ status: "approved" }).eq("id", txId);
-                await supabase.rpc("increment_balance", { user_id_param: tx.user_id, amount_param: tx.amount });
-                const { data: user } = await supabase.from("users").select("telegram_chat_id").eq("id", tx.user_id).single();
-                if (user?.telegram_chat_id) {
-                  userBot?.sendMessage(user.telegram_chat_id, `✅ تم قبول طلب الشحن الخاص بك! تم إضافة ${tx.amount}$ لرصيدك.`);
-                }
-                adminBot!.sendMessage(chatId, `✅ تم قبول الشحن #TX${txId}`);
+                const apr2 = await approveTransactionCore(txId);
+                adminBot!.sendMessage(chatId, apr2.ok ? `✅ تم قبول الشحن #TX${txId} (أُضيف ${apr2.finalAmount}$ بعد البونص/العمولة)` : `⚠️ ${apr2.error}`);
               }
             } else if (text === "رفض") {
               await supabase.from("transactions").update({ status: "rejected" }).eq("id", txId);
@@ -16541,14 +17804,16 @@ async function startBots(isHotRestart: boolean = false) {
             const ordId = ordMatch[1];
             const { data: order } = await supabase.from("orders").select("*").eq("id", ordId).single();
             if (order) {
+              // [BOT-PARITY] نفس منطق لوحة التحكم تماماً: القبول يُرسل الطلب للمزوّد (إن كان مرتبطاً بـ API)
+              // ويُبقيه معلّقاً مع السبب الدقيق إن فشل، والرفض يُرجع رصيد العميل ويعكس عمولة الوكيل.
               if (text === "تم") {
-                await supabase.from("orders").update({ status: "accepted" }).eq("id", ordId);
-                const { data: user } = await supabase.from("users").select("telegram_chat_id").eq("id", order.user_id).single();
-                if (user?.telegram_chat_id) userBot?.sendMessage(user.telegram_chat_id, `✅ تم قبول طلبك #${ordId}`);
-                adminBot!.sendMessage(chatId, `✅ تم قبول الطلب #ORD${ordId}`);
+                const r = await callOrderStatusEndpoint(ordId, "approved");
+                adminBot!.sendMessage(chatId, r.success
+                  ? `✅ تم قبول الطلب #ORD${ordId}${r.finalStatus ? ` — الحالة: ${r.finalStatus}` : ""}`
+                  : `⚠️ لم يُقبل الطلب #ORD${ordId} وبقي معلّقاً.\nالسبب: ${r.error}`);
               } else if (text === "رفض") {
-                await supabase.from("orders").update({ status: "rejected" }).eq("id", ordId);
-                adminBot!.sendMessage(chatId, `❌ تم رفض الطلب #ORD${ordId}`);
+                const r = await callOrderStatusEndpoint(ordId, "rejected");
+                adminBot!.sendMessage(chatId, r.success ? `❌ تم رفض الطلب #ORD${ordId} وإرجاع الرصيد للعميل` : `⚠️ تعذّر رفض الطلب #ORD${ordId}: ${r.error}`);
               } else {
                 await supabase.from("orders").update({ admin_response: text }).eq("id", ordId);
                 const { data: user } = await supabase.from("users").select("telegram_chat_id").eq("id", order.user_id).single();
@@ -16564,6 +17829,9 @@ async function startBots(isHotRestart: boolean = false) {
 
         const state = userStates.get(chatId);
         if (!state) return;
+
+        // [PHASE-BOTS] حالات إدخال ميزات الموقع الجديدة (x_*)
+        if (await adminExtras.handleMessage(msg, state)) return;
 
         if (state.step === "admin_broadcast_msg") {
           await supabase.from("notifications").insert({ title: "إعلان جديد", message: text, type: "info" });
@@ -17040,7 +18308,7 @@ async function startBots(isHotRestart: boolean = false) {
         const now = new Date().toISOString();
         const { data: linkingCode } = await supabase.from("telegram_linking_codes").select("*").eq("code", startParam).gt("expires_at", now).single();
         if (linkingCode) {
-          await supabase.from("users").update({ telegram_chat_id: chatId }).eq("id", linkingCode.user_id);
+          await bindTelegramChat(linkingCode.user_id, chatId);
           await supabase.from("telegram_linking_codes").delete().eq("id", linkingCode.id);
           const { data: user } = await supabase.from("users").select("*").eq("id", linkingCode.user_id).single();
           userBot!.sendMessage(chatId, "✅ تم ربط حسابك بنجاح!");
@@ -17048,8 +18316,23 @@ async function startBots(isHotRestart: boolean = false) {
           return;
         }
 
+        // [AGENTS] رابط الوكيل للبوت: t.me/<bot>?start=agent_CODE
+        const agentStart = /^agent_([A-Za-z0-9]{4,16})$/.exec(startParam);
+        if (agentStart) {
+          const { data: already } = await supabase.from("users").select("*").eq("telegram_chat_id", chatId).maybeSingle();
+          if (already) { sendMainMenu(chatId, already, userBot!); return; }
+          const agentIdFromLink = await agentCore.resolveAgentIdByCode(agentStart[1]);
+          if (agentIdFromLink) {
+            userStates.set(chatId, { step: "register_name", data: { agentId: agentIdFromLink, agentCode: agentStart[1].toUpperCase() } });
+            userBot!.sendMessage(chatId, `مرحباً بك! 🤝 تمت دعوتك عبر الوكيل (${agentStart[1].toUpperCase()}).\nيرجى إدخال اسمك الكامل لإنشاء حساب:`);
+            return;
+          }
+        }
+
         // Referral code
-        const { data: referrer } = await supabase.from("users").select("id").eq("id", startParam).single();
+        const { data: referrer } = /^[0-9]{1,12}$/.test(startParam)
+          ? await supabase.from("users").select("id").eq("id", startParam).maybeSingle()
+          : { data: null as any };
         if (referrer) {
           userStates.set(chatId, { step: "register_name", data: { referralCode: startParam } });
           userBot!.sendMessage(chatId, `مرحباً بك! لقد تمت دعوتك.\nيرجى إدخال اسمك الكامل لإنشاء حساب:`);
@@ -17222,7 +18505,7 @@ async function startBots(isHotRestart: boolean = false) {
         return;
       }
 
-      let text = `📦 طلباتي — صفحة ${safePage} من ${totalPages}\n\n`;
+      let text = `${await userExtras.nameLine(userId)}📦 طلباتي — صفحة ${safePage} من ${totalPages}\n\n`;
       const keyboard: any[] = [filterRow];
 
       pageOrders.forEach((o: any) => {
@@ -17358,7 +18641,7 @@ async function startBots(isHotRestart: boolean = false) {
         return;
       }
 
-      let text = `💳 دفعاتي — صفحة ${safePage} من ${totalPages}\n\n`;
+      let text = `${await userExtras.nameLine(userId)}💳 دفعاتي — صفحة ${safePage} من ${totalPages}\n\n`;
       const keyboard: any[] = [filterRow];
 
       pageTxs.forEach((t: any) => {
@@ -17610,6 +18893,13 @@ async function startBots(isHotRestart: boolean = false) {
         userStates.set(chatId, { step: "register_name", data: {} });
         userBot!.sendMessage(chatId, "يرجى إدخال اسمك الكامل:");
 
+      } else if (data === "reg_agent_skip") {
+        const st = userStates.get(chatId);
+        if (st?.step === "register_agent") {
+          st.step = "register_password";
+          userBot!.sendMessage(chatId, "يرجى إدخال كلمة المرور (8 أحرف وأرقام على الأقل):");
+        }
+
       } else if (data === "login_with_code") {
         userStates.set(chatId, { step: "login_with_code", data: {} });
         userBot!.sendMessage(chatId, "🆔 يرجى إدخال كود الربط المؤقت من الموقع:");
@@ -17634,6 +18924,14 @@ async function startBots(isHotRestart: boolean = false) {
         userBot!.sendMessage(chatId, "🔚 تم إنهاء المحادثة مع الدعم الفني.");
         if (user) sendMainMenu(chatId, user, userBot!);
 
+      } else if (data === "my_rank" || data === "idv_home" || data === "idv_start" || data === "idv_cancel") {
+        const u = await userExtras.userByChat(chatId);
+        if (!u) return userBot!.sendMessage(chatId, "يرجى تسجيل الدخول أولاً.");
+        if (data === "my_rank") await userExtras.rankPage(chatId, u);
+        else if (data === "idv_home") await userExtras.identityHome(chatId, u);
+        else if (data === "idv_start") await userExtras.identityStart(chatId, u);
+        else { userStates.delete(chatId); userBot!.sendMessage(chatId, "تم إلغاء طلب التوثيق."); }
+
       } else if (data === "my_info") {
         const { data: user } = await supabase.from("users").select("*").eq("telegram_chat_id", chatId).single();
         if (!user) return userBot!.sendMessage(chatId, "يرجى تسجيل الدخول أولاً.");
@@ -17651,11 +18949,16 @@ async function startBots(isHotRestart: boolean = false) {
         };
 
         let text = `👤 معلوماتي:\n\n`;
-        text += `📝 الاسم: ${user.name || "—"}\n`;
+        text += `📝 الاسم: ${user.name || "—"}${userExtras.verifiedMark(user)}\n`;
         text += `📧 البريد: ${user.email || "—"}\n`;
         text += `🆔 رقم الدخول: #${user.id}\n`;
         if (user.phone) text += `📱 الهاتف: ${user.phone}\n`;
         text += `${user.is_vip ? "💎 الحالة: VIP" : "🔰 الحالة: عادي"}\n`;
+        text += `🛡️ التوثيق: ${user.identity_verified ? "موثّق ✅" : "غير موثّق"}\n`;
+        if (user.rank_id) {
+          const { data: rk } = await supabase.from("ranks").select("name").eq("id", user.rank_id).maybeSingle();
+          if (rk?.name) text += `🏅 الرتبة: ${rk.name}\n`;
+        }
         if (stats?.profile_badge) text += `🏅 الشارة: ${badgeMap[stats.profile_badge] || ""} ${stats.profile_badge}\n`;
         if (stats?.user_title) text += `🎖️ اللقب: ${stats.user_title}\n`;
         text += `\n📊 الإحصائيات:\n`;
@@ -17916,7 +19219,9 @@ async function startBots(isHotRestart: boolean = false) {
         const count = referrals?.length || 0;
         const botInfo = await userBot!.getMe();
         const referralLink = `https://t.me/${botInfo.username}?start=${user.id}`;
-        userBot!.sendMessage(chatId, `🔗 نظام الإحالة:\n\nرابط الإحالة الخاص بك:\n${referralLink}\n\nعدد المستخدمين المسجلين عبر رابطك: ${count}\n\nتحصل على عمولة 5% عن كل عملية شراء!`);
+        const { data: refRateRow } = await supabase.from("settings").select("value").eq("key", "referral_commission").maybeSingle();
+        const refRatePct = parseFloat(refRateRow?.value || "5") || 5;
+        userBot!.sendMessage(chatId, `🔗 نظام الإحالة:\n\nرابط الإحالة الخاص بك:\n${referralLink}\n\nعدد المستخدمين المسجلين عبر رابطك: ${count}\n\nتحصل على عمولة ${refRatePct}% من صافي ربح كل طلب يشتريه من أحلته!`);
 
       } else if (data === "share") {
         const { data: user } = await supabase.from("users").select("id").eq("telegram_chat_id", chatId).single();
@@ -17964,20 +19269,31 @@ async function startBots(isHotRestart: boolean = false) {
         userBot!.sendMessage(chatId, "👋 تم تسجيل الخروج بنجاح. يمكنك العودة في أي وقت!");
 
       } else if (data === "topup_balance") {
-        const { data: user } = await supabase.from("users").select("id").eq("telegram_chat_id", chatId).single();
+        const { data: user } = await supabase.from("users").select("id, identity_verified, is_banned, blocked_until, is_blocked").eq("telegram_chat_id", chatId).single();
         if (!user) return userBot!.sendMessage(chatId, "يرجى تسجيل الدخول أولاً.");
+        { const banT = await checkAndClearBan(user); if (banT.banned || user.is_blocked) return userBot!.sendMessage(chatId, `❌ ${banT.message || "حسابك موقوف. تواصل مع الدعم."}`); }
 
         const { data: pending } = await supabase.from("transactions").select("id").eq("user_id", user.id).eq("status", "pending");
         if ((pending?.length || 0) >= 2) return userBot!.sendMessage(chatId, "⚠️ لا يمكنك إرسال أكثر من مدفوعتين قيد المراجعة.");
 
         const { data: methods } = await supabase.from("payment_methods").select("*").eq("active", true);
         if (!methods || methods.length === 0) return userBot!.sendMessage(chatId, "لا توجد طرق دفع متاحة حالياً.");
-        const keyboard = methods.map((m: any) => [{ text: m.name, callback_data: `topup_method_${m.id}` }]);
+        const keyboard = methods.map((m: any) => [{ text: userExtras.methodLabel(m, user), callback_data: `topup_method_${m.id}` }]);
         userBot!.sendMessage(chatId, "اختر طريقة الدفع:", { reply_markup: { inline_keyboard: keyboard } });
 
       } else if (data?.startsWith("topup_method_")) {
         const methodId = data.split("_")[2];
         const { data: method } = await supabase.from("payment_methods").select("*").eq("id", methodId).single();
+        if (!method || method.active === false) return userBot!.sendMessage(chatId, "❌ طريقة الدفع هذه غير متاحة حالياً.");
+        // [PHASE-BOTS] اشتراط توثيق الهوية (تحقق السيرفر) — كالموقع تماماً
+        {
+          const { data: tuser } = await supabase.from("users").select("id").eq("telegram_chat_id", chatId).single();
+          if (!tuser) return userBot!.sendMessage(chatId, "يرجى تسجيل الدخول أولاً.");
+          const gateMsg = await userExtras.identityGate(tuser.id, methodId);
+          if (gateMsg) {
+            return userBot!.sendMessage(chatId, `🔒 ${gateMsg}`, { reply_markup: { inline_keyboard: [[{ text: "🛡️ الانتقال إلى توثيق الهوية", callback_data: "idv_home" }]] } });
+          }
+        }
         let extraFields: Array<{ id: string; label: string; required: boolean }> = [];
         try {
           const parsedPmFields = typeof method?.custom_fields === "string" ? JSON.parse(method.custom_fields) : method?.custom_fields;
@@ -17987,7 +19303,9 @@ async function startBots(isHotRestart: boolean = false) {
         }
         const isAutoMethod = method?.method_type === "syriatel" || method?.method_type === "shamcash" || method?.method_type === "binance";
         userStates.set(chatId, { step: "topup_amount", data: { methodId, extraFields, isAutoMethod } });
-        userBot!.sendMessage(chatId, `💳 طريقة الدفع: ${method?.name}\nالعنوان: ${method?.wallet_address}\nالحد الأدنى: ${method?.min_amount} $\n\n${method?.instructions || ""}\n\nيرجى إدخال المبلغ المراد شحنه ($):`);
+        const bonusTxt = userExtras.bonusLine(method);
+        await userBot!.sendMessage(chatId, `💳 طريقة الدفع: ${method?.name}\nالعنوان: ${method?.wallet_address}\nالحد الأدنى: ${method?.min_amount} $${bonusTxt ? `\n${bonusTxt}` : ""}\n\n${method?.instructions || ""}\n\nيرجى إدخال المبلغ المراد شحنه ($):`);
+        await userExtras.sendMethodQr(chatId, method); // [PHASE-BOTS] QR: توليد تلقائي أو صورة جاهزة
 
       } else if (data === "charge_apps") {
         const { data: categories } = await supabase.from("categories").select("*").eq("active", true).order("order_index");
@@ -18029,7 +19347,7 @@ async function startBots(isHotRestart: boolean = false) {
           return;
         }
 
-        const { data: products } = await supabase.from("products").select("*").eq("subcategory_id", subId).eq("available", true);
+        const products = await fetchAllRowsPaged((f, t) => supabase.from("products").select("*").eq("subcategory_id", subId).eq("available", true).order("order_index", { ascending: true }).order("id", { ascending: true }).range(f, t)); // [FIX-PAGINATION] + ترتيب الموقع
         if (!products || products.length === 0) return userBot!.sendMessage(chatId, "لا توجد منتجات متاحة.");
         const { data: subRow } = await supabase.from("subcategories").select("category_id").eq("id", subId).single();
         const { data: currentUser1 } = await supabase.from("users").select("is_vip").eq("telegram_chat_id", chatId).single();
@@ -18046,7 +19364,7 @@ async function startBots(isHotRestart: boolean = false) {
 
       } else if (data?.startsWith("subsub_")) {
         const subSubId = data.split("_")[1];
-        const { data: products } = await supabase.from("products").select("*").eq("sub_sub_category_id", subSubId).eq("available", true);
+        const products = await fetchAllRowsPaged((f, t) => supabase.from("products").select("*").eq("sub_sub_category_id", subSubId).eq("available", true).order("order_index", { ascending: true }).order("id", { ascending: true }).range(f, t)); // [FIX-PAGINATION] + ترتيب الموقع
         if (!products || products.length === 0) return userBot!.sendMessage(chatId, "لا توجد منتجات متاحة.");
         const { data: subSubRow } = await supabase.from("sub_sub_categories").select("subcategory_id").eq("id", subSubId).single();
         const { data: currentUser2 } = await supabase.from("users").select("is_vip").eq("telegram_chat_id", chatId).single();
@@ -18061,12 +19379,12 @@ async function startBots(isHotRestart: boolean = false) {
         const { data: currentUserPg } = await supabase.from("users").select("is_vip").eq("telegram_chat_id", chatId).single();
 
         if (kind === "s") {
-          const { data: products } = await supabase.from("products").select("*").eq("subcategory_id", refId).eq("available", true);
+          const products = await fetchAllRowsPaged((f, t) => supabase.from("products").select("*").eq("subcategory_id", refId).eq("available", true).order("order_index", { ascending: true }).order("id", { ascending: true }).range(f, t)); // [FIX-PAGINATION] + ترتيب الموقع
           if (!products || products.length === 0) return userBot!.sendMessage(chatId, "لا توجد منتجات متاحة.");
           const { data: subRow } = await supabase.from("subcategories").select("category_id").eq("id", refId).single();
           await sendProductsList(chatId, products, `back_sub_${subRow?.category_id}`, currentUserPg, pageNum, `prodpage_s_${refId}`, query.message?.message_id);
         } else {
-          const { data: products } = await supabase.from("products").select("*").eq("sub_sub_category_id", refId).eq("available", true);
+          const products = await fetchAllRowsPaged((f, t) => supabase.from("products").select("*").eq("sub_sub_category_id", refId).eq("available", true).order("order_index", { ascending: true }).order("id", { ascending: true }).range(f, t)); // [FIX-PAGINATION] + ترتيب الموقع
           if (!products || products.length === 0) return userBot!.sendMessage(chatId, "لا توجد منتجات متاحة.");
           const { data: subSubRow } = await supabase.from("sub_sub_categories").select("subcategory_id").eq("id", refId).single();
           await sendProductsList(chatId, products, `back_subsub_${subSubRow?.subcategory_id}`, currentUserPg, pageNum, `prodpage_x_${refId}`, query.message?.message_id);
@@ -18108,7 +19426,8 @@ async function startBots(isHotRestart: boolean = false) {
           return;
         }
 
-        const price = user.is_vip ? product.price * 0.95 : product.price;
+        const baseTotal = Number(product.price) || 0;
+        const price = (await botFinalPrice(user, product, baseTotal)).final;
         if (user.balance < price) return userBot!.sendMessage(chatId, `❌ رصيدك غير كافٍ. السعر: ${price.toFixed(2)}$ ورصيدك: ${user.balance.toFixed(2)}$`);
 
         if (product.store_type === "quick_order" || (product.requires_input && product.store_type !== "quantities") || hasProductFields(product.custom_fields)) {
@@ -18116,7 +19435,7 @@ async function startBots(isHotRestart: boolean = false) {
 
           userStates.set(chatId, {
             step: "quick_order_field",
-            data: { productId: prodId, price, product, user, fields: orderedFields, fieldIndex: 0, fieldValues: {} }
+            data: { productId: prodId, price, baseTotal, product, user, fields: orderedFields, fieldIndex: 0, fieldValues: {} }
           });
           const firstField = orderedFields[0];
           userBot!.sendMessage(chatId, `يرجى إدخال "${firstField.label}"${firstField.required ? "" : " (اختياري، أرسل - للتخطي)"}:`);
@@ -18125,10 +19444,10 @@ async function startBots(isHotRestart: boolean = false) {
 
         if (product.requires_input) {
           const prompt = "يرجى إدخال البيانات المطلوبة للمنتج:";
-          userStates.set(chatId, { step: "purchase_input", data: { productId: prodId, price, product, user } });
+          userStates.set(chatId, { step: "purchase_input", data: { productId: prodId, price, baseTotal, product, user } });
           userBot!.sendMessage(chatId, prompt);
         } else {
-          processBotOrder(chatId, user, product, price, {});
+          processBotOrder(chatId, user, product, price, {}, 1, baseTotal);
         }
 
       } else if (data?.startsWith("confirm_quick_order")) {
@@ -18139,7 +19458,8 @@ async function startBots(isHotRestart: boolean = false) {
 
         const freshUser = (await supabase.from("users").select("*").eq("telegram_chat_id", chatId).single()).data;
         if (!freshUser) return userBot!.sendMessage(chatId, "يرجى تسجيل الدخول أولاً.");
-        const finalPrice = freshUser.is_vip ? product.price * 0.95 : product.price;
+        const confirmBase = Number(state.data.baseTotal ?? product.price) || 0;
+        const finalPrice = (await botFinalPrice(freshUser, product, confirmBase)).final;
         if (freshUser.balance < finalPrice) return userBot!.sendMessage(chatId, `❌ رصيدك غير كافٍ. السعر: ${finalPrice.toFixed(2)}$ ورصيدك: ${freshUser.balance.toFixed(2)}$`);
 
         const primaryValue = fieldValues[defaultFields[0]?.id] || "";
@@ -18153,7 +19473,7 @@ async function startBots(isHotRestart: boolean = false) {
             : undefined
         };
 
-        processBotOrder(chatId, freshUser, product, finalPrice, extraData, state.data.quantity || 1);
+        processBotOrder(chatId, freshUser, product, finalPrice, extraData, state.data.quantity || 1, confirmBase);
 
       } else if (data === "cancel_order") {
         userStates.delete(chatId);
@@ -18186,9 +19506,10 @@ async function startBots(isHotRestart: boolean = false) {
         const storeTypeLabel = storeTypeLabels[product.store_type] || product.store_type || "عادي";
 
         let text = `🛍️ ${product.name}\n\n${product.description || ""}\n\n💵 السعر: ${product.price}$`;
-        if (user?.is_vip) {
-          const vipPrice = product.price * 0.95;
-          text += `\n💎 سعر VIP: ${vipPrice.toFixed(2)}$`;
+        if (user) {
+          // [BOT-PARITY] نسبة الخصم الفعلية لهذا المنتج (VIP/رتبة/...) كما يحسبها الموقع
+          const dp = await botDiscountPercent(user, product, false);
+          if (dp > 0) text = text.replace(`💵 السعر: ${product.price}$`, botPriceBreakdown(Number(product.price) || 0, dp, !!user.is_vip));
         }
         text += `\n📦 نوع المتجر: ${storeTypeLabel}`;
 
@@ -18235,7 +19556,7 @@ async function startBots(isHotRestart: boolean = false) {
         const { data: linkingCode } = await supabase.from("telegram_linking_codes").select("*").eq("code", code).gt("expires_at", now).single();
         if (linkingCode) {
           const { data: user } = await supabase.from("users").select("*").eq("id", linkingCode.user_id).single();
-          await supabase.from("users").update({ telegram_chat_id: chatId }).eq("id", linkingCode.user_id);
+          await bindTelegramChat(linkingCode.user_id, chatId);
           await supabase.from("telegram_linking_codes").delete().eq("id", linkingCode.id);
           userStates.delete(chatId);
           userBot!.sendMessage(chatId, "✅ تم تسجيل الدخول بنجاح عبر الكود!");
@@ -18243,6 +19564,9 @@ async function startBots(isHotRestart: boolean = false) {
           return;
         }
       }
+
+      // [PHASE-BOTS] صور توثيق الهوية (حالات idv_*)
+      if (photo && await userExtras.handlePhoto(msg)) return;
 
       // Photo: avatar upload
       if (photo) {
@@ -18282,7 +19606,11 @@ async function startBots(isHotRestart: boolean = false) {
             const fileRes = await fetch(fileUrl);
             const buffer = await fileRes.arrayBuffer();
             const receiptUrl = await uploadBufferToImgbb(buffer);
-            const { data: method } = await supabase.from("payment_methods").select("name").eq("id", state.data.methodId).single();
+            const { data: method } = await supabase.from("payment_methods").select("name, bonus_type, bonus_percent").eq("id", state.data.methodId).single();
+            {
+              const gateRc = await userExtras.identityGate(user.id, state.data.methodId);
+              if (gateRc) { userStates.delete(chatId); return void userBot!.sendMessage(chatId, `🔒 ${gateRc}`); }
+            }
 
             const extraFields: Array<{ id: string; label: string; required: boolean }> = state.data.extraFields || [];
             const fieldValues: Record<string, string> = state.data.fieldValues || {};
@@ -18295,6 +19623,8 @@ async function startBots(isHotRestart: boolean = false) {
               amount: state.data.amount,
               status: "pending",
               payment_method_id: state.data.methodId,
+              bonus_type: (method as any)?.bonus_type || null,
+              bonus_percent: (method as any)?.bonus_percent || null,
               receipt_image_url: receiptUrl,
               tx_number: state.data.txNumber || null,
               custom_fields_data: customFieldsData ? JSON.stringify(customFieldsData) : null
@@ -18307,7 +19637,7 @@ async function startBots(isHotRestart: boolean = false) {
               const adminMsg = [
                 `💰 طلب شحن جديد #TX${tx.id}`,
                 "",
-                `👤 المستخدم: ${user.name}`,
+                `👤 المستخدم: ${user.name}${userExtras.verifiedMark(user)}`,
                 `🔢 رقم الدخول: #${user.id}`,
                 `💵 المبلغ: ${state.data.amount}$`,
                 `💳 طريقة الدفع: ${method?.name}`,
@@ -18401,6 +19731,7 @@ async function startBots(isHotRestart: boolean = false) {
 
       const state = userStates.get(chatId);
       if (!state) return;
+      if (await userExtras.handleText(msg, state)) return; // [PHASE-BOTS] نص أثناء طلب التوثيق
 
       if (state.step === "edit_profile_name") {
         if (text.trim() !== "-") state.data.name = text.trim();
@@ -18448,7 +19779,12 @@ async function startBots(isHotRestart: boolean = false) {
 
       } else if (state.step === "topup_amount") {
         const amount = parseFloat(text);
-        if (isNaN(amount) || amount <= 0) return userBot!.sendMessage(chatId, "❌ يرجى إدخال مبلغ صحيح:");
+        if (isNaN(amount) || amount <= 0 || amount > 100000) return userBot!.sendMessage(chatId, "❌ يرجى إدخال مبلغ صحيح:");
+        {
+          const { data: pmMin } = await supabase.from("payment_methods").select("min_amount").eq("id", state.data.methodId).maybeSingle();
+          const minAmt = Number(pmMin?.min_amount) || 0;
+          if (minAmt > 0 && amount < minAmt) return userBot!.sendMessage(chatId, `❌ الحد الأدنى لهذه الطريقة ${minAmt}$. أدخل مبلغاً أكبر:`);
+        }
         state.data.amount = amount;
 
         // الطرق التلقائية (شام كاش/سيرياتيل) لا تحتاج حقول إضافية كصورة الإيصال أو الملاحظة،
@@ -18506,6 +19842,10 @@ async function startBots(isHotRestart: boolean = false) {
           return userBot!.sendMessage(chatId, "❌ يرجى تسجيل الدخول أولاً.");
         }
 
+        {
+          const gateAuto = await userExtras.identityGate(bUser.id, state.data.methodId);
+          if (gateAuto) { userStates.delete(chatId); return userBot!.sendMessage(chatId, `🔒 ${gateAuto}`); }
+        }
         userBot!.sendMessage(chatId, "⏳ جاري التحقق من رقم العملية تلقائياً...");
         try {
           const result: any = await performAutoTopup({
@@ -18623,14 +19963,17 @@ async function startBots(isHotRestart: boolean = false) {
         const defaultFields = fields.filter((f: any) => f.isDefault);
         const customFields = fields.filter((f: any) => !f.isDefault);
         const primaryValue = fieldValues[defaultFields[0]?.id] || "";
-        const finalPrice = user.is_vip ? product.price * 0.95 : product.price;
+        // [BOT-PARITY] الإجمالي = سعر الوحدة × الكمية (كان يُتجاهل qty لمنتجات "الكميات") ثم خصم الموقع نفسه
+        const fieldsBase = Number(state.data.baseTotal ?? product.price) || 0;
+        const fieldsQuote = await botFinalPrice(user, product, fieldsBase);
+        const finalPrice = fieldsQuote.final;
 
         userStates.set(chatId, {
           step: "quick_order_confirm",
-          data: { product, user, price: finalPrice, fieldValues, defaultFields, customFields, quantity: state.data.quantity || 1 }
+          data: { product, user, price: finalPrice, baseTotal: fieldsBase, fieldValues, defaultFields, customFields, quantity: state.data.quantity || 1 }
         });
 
-        let confirmText = `تأكيد الطلب:\nالمنتج: ${product.name}\nالمعرف: ${primaryValue}\nالكمية: 1\nالسعر الإجمالي: ${finalPrice.toFixed(2)}$`;
+        let confirmText = `تأكيد الطلب:\nالمنتج: ${product.name}\nالمعرف: ${primaryValue}\nالكمية: ${state.data.quantity || 1}\n\n${botPriceBreakdown(fieldsBase, fieldsQuote.percent, !!user?.is_vip)}`;
         if (customFields.length > 0) {
           confirmText += "\n\nحقول إضافية:\n" + customFields.map((f: any) => `${f.label}: ${fieldValues[f.id] || "-"}`).join("\n");
         }
@@ -18648,7 +19991,7 @@ async function startBots(isHotRestart: boolean = false) {
         const { product, user, price, quantity } = state.data;
         const extraData = product.store_type === "quick_order" ? { playerId: text, storeType: "quick_order" } : { input: text };
         userStates.delete(chatId);
-        processBotOrder(chatId, user, product, price, extraData, quantity || 1);
+        processBotOrder(chatId, user, product, price, extraData, quantity || 1, Number(state.data.baseTotal ?? product.price) || 0);
 
       } else if (state.step === "quantity_input") {
         // [FIX] معالجة إدخال الكمية لمنتجات نوع quantities، يطابق التحقق في CheckoutPage.tsx و /api/orders
@@ -18669,7 +20012,7 @@ async function startBots(isHotRestart: boolean = false) {
         const freshUser = (await supabase.from("users").select("*").eq("telegram_chat_id", chatId).single()).data;
         if (!freshUser) { userStates.delete(chatId); return userBot!.sendMessage(chatId, "يرجى تسجيل الدخول أولاً."); }
         const baseTotal = unitPrice * qty;
-        const finalPrice = freshUser.is_vip ? baseTotal * 0.95 : baseTotal;
+        const finalPrice = (await botFinalPrice(freshUser, product, baseTotal)).final;
         if (freshUser.balance < finalPrice) {
           userStates.delete(chatId);
           return userBot!.sendMessage(chatId, `❌ رصيدك غير كافٍ. الإجمالي: ${finalPrice.toFixed(2)}$ ورصيدك: ${freshUser.balance.toFixed(2)}$`);
@@ -18680,55 +20023,114 @@ async function startBots(isHotRestart: boolean = false) {
 
           userStates.set(chatId, {
             step: "quick_order_field",
-            data: { productId: product.id, price: finalPrice, product, user: freshUser, fields: orderedFields, fieldIndex: 0, fieldValues: {}, quantity: qty }
+            data: { productId: product.id, price: finalPrice, baseTotal, product, user: freshUser, fields: orderedFields, fieldIndex: 0, fieldValues: {}, quantity: qty }
           });
           const firstField = orderedFields[0];
           userBot!.sendMessage(chatId, `يرجى إدخال "${firstField.label}"${firstField.required ? "" : " (اختياري، أرسل - للتخطي)"}:`);
         } else {
-          processBotOrder(chatId, freshUser, product, finalPrice, { quantity: qty }, qty);
+          processBotOrder(chatId, freshUser, product, finalPrice, { quantity: qty }, qty, baseTotal);
         }
 
       } else if (state.step === "login_email") {
-        state.data.email = text;
+        const loginEmail = botNormEmail(text);
+        if (!botValidEmail(loginEmail)) return userBot!.sendMessage(chatId, "❌ صيغة البريد الإلكتروني غير صحيحة، أعد إدخاله:");
+        state.data.email = loginEmail;
         state.step = "login_password";
         userBot!.sendMessage(chatId, "يرجى إدخال كلمة المرور:");
 
       } else if (state.step === "login_password") {
-        const { data: user } = await supabase.from("users").select("*").eq("email", state.data.email).single();
-        if (user) {
-          const isMatch = await bcrypt.compare(text, user.password_hash);
-          if (isMatch) {
-            await supabase.from("users").update({ telegram_chat_id: chatId }).eq("id", user.id);
-            userStates.delete(chatId);
-            userBot!.sendMessage(chatId, "✅ تم تسجيل الدخول بنجاح!");
-            sendMainMenu(chatId, user, userBot!);
-            return;
-          }
+        // حذف رسالة كلمة المرور من المحادثة فوراً
+        userBot!.deleteMessage(chatId, msg.message_id).catch(() => {});
+        const lockedMin = botAuthLocked(chatId);
+        if (lockedMin) {
+          userStates.delete(chatId);
+          return userBot!.sendMessage(chatId, `⛔ محاولات كثيرة خاطئة. حاول بعد ${lockedMin} دقيقة.`);
         }
-        userBot!.sendMessage(chatId, "❌ البريد الإلكتروني أو كلمة المرور غير صحيحة. حاول مرة أخرى /start");
+        const { data: user } = await supabase.from("users").select("*").eq("email", state.data.email).maybeSingle();
+        if (user && !user.password_hash) {
+          userStates.delete(chatId);
+          return userBot!.sendMessage(chatId, "ℹ️ هذا الحساب مسجّل عبر Google ولا يملك كلمة مرور. من الموقع (حسابي) أنشئ كود ربط، ثم اختر «تسجيل عبر كود الربط».");
+        }
+        if (user && await bcrypt.compare(String(text), user.password_hash)) {
+          if (!user.is_verified) {
+            userStates.delete(chatId);
+            return userBot!.sendMessage(chatId, "❌ هذا الحساب غير مفعّل بعد. اختر «إنشاء حساب جديد» بنفس البريد لإرسال رمز التفعيل من جديد.");
+          }
+          const banState = await checkAndClearBan(user);
+          if (banState.banned || user.is_blocked) {
+            userStates.delete(chatId);
+            return userBot!.sendMessage(chatId, `❌ ${banState.message || "حسابك موقوف. تواصل مع الدعم."}`);
+          }
+          await bindTelegramChat(user.id, chatId);
+          botAuthFails.delete(chatId);
+          userStates.delete(chatId);
+          userBot!.sendMessage(chatId, "✅ تم تسجيل الدخول بنجاح!");
+          sendMainMenu(chatId, user, userBot!);
+          return;
+        }
+        const nowLocked = botAuthFail(chatId);
         userStates.delete(chatId);
+        userBot!.sendMessage(chatId, nowLocked
+          ? "⛔ محاولات كثيرة خاطئة. تم إيقاف المحاولات 15 دقيقة."
+          : "❌ البريد الإلكتروني أو كلمة المرور غير صحيحة. حاول مرة أخرى /start");
 
       } else if (state.step === "register_name") {
-        state.data.name = text;
+        const nm = String(text || "").replace(/\s+/g, " ").trim();
+        if (nm.length < 2 || nm.length > 60) return userBot!.sendMessage(chatId, "❌ الاسم يجب أن يكون بين 2 و60 حرفاً، أعد إدخاله:");
+        state.data.name = nm;
         state.step = "register_email";
         userBot!.sendMessage(chatId, "يرجى إدخال البريد الإلكتروني:");
 
       } else if (state.step === "register_email") {
-        state.data.email = text;
+        const regEmail = botNormEmail(text);
+        if (!botValidEmail(regEmail)) return userBot!.sendMessage(chatId, "❌ صيغة البريد الإلكتروني غير صحيحة، أعد إدخاله:");
+        state.data.email = regEmail;
         state.step = "register_phone";
         userBot!.sendMessage(chatId, "يرجى إدخال رقم الهاتف:");
 
       } else if (state.step === "register_phone") {
-        state.data.phone = text;
+        const ph = String(text || "").trim();
+        if (!botValidPhone(ph)) return userBot!.sendMessage(chatId, "❌ رقم الهاتف غير صحيح (أرقام فقط، 7 إلى 15 رقماً)، أعد إدخاله:");
+        state.data.phone = ph;
+        if (!state.data.agentId && (await agentCore.getAgentSettings()).enabled) {
+          state.step = "register_agent";
+          userBot!.sendMessage(chatId, "🤝 إذا كان لديك كود وكيل أدخله الآن (اختياري)، أو اضغط «تخطي»:", {
+            reply_markup: { inline_keyboard: [[{ text: "⏭️ تخطي", callback_data: "reg_agent_skip" }]] }
+          });
+          return;
+        }
         state.step = "register_password";
         userBot!.sendMessage(chatId, "يرجى إدخال كلمة المرور (8 أحرف وأرقام على الأقل):");
 
+      } else if (state.step === "register_agent") {
+        const raw = String(text || "").trim();
+        if (/^(تخطي|تخطى|skip|-|0)$/i.test(raw)) {
+          state.step = "register_password";
+          return userBot!.sendMessage(chatId, "يرجى إدخال كلمة المرور (8 أحرف وأرقام على الأقل):");
+        }
+        const agentIdTyped = await agentCore.resolveAgentIdByCode(raw);
+        if (!agentIdTyped) {
+          return userBot!.sendMessage(chatId, "❌ كود الوكيل غير صحيح أو غير مفعّل. أعد إدخاله أو اضغط «تخطي»:", {
+            reply_markup: { inline_keyboard: [[{ text: "⏭️ تخطي", callback_data: "reg_agent_skip" }]] }
+          });
+        }
+        state.data.agentId = agentIdTyped;
+        state.data.agentCode = raw.toUpperCase();
+        state.step = "register_password";
+        userBot!.sendMessage(chatId, `✅ تم ربطك بالوكيل (${raw.toUpperCase()}).\nيرجى إدخال كلمة المرور (8 أحرف وأرقام على الأقل):`);
+
       } else if (state.step === "register_password") {
+        userBot!.deleteMessage(chatId, msg.message_id).catch(() => {});
         const pw = text.trim();
         if (pw.length < 8 || !/[a-zA-Z]/.test(pw) || !/[0-9]/.test(pw)) {
           return userBot!.sendMessage(chatId, "❌ كلمة المرور يجب أن تكون 8 أحرف على الأقل وتحتوي على أحرف وأرقام. أعد الإدخال:");
         }
         state.data.password = pw;
+        // منع إغراق البريد برموز التحقق (رمز واحد كل 60 ثانية لكل بريد)
+        const lastSent = botOtpLastSent.get(state.data.email) || 0;
+        if (Date.now() - lastSent < 60000) {
+          return userBot!.sendMessage(chatId, `⏳ تم إرسال رمز قبل قليل. انتظر ${Math.ceil((60000 - (Date.now() - lastSent)) / 1000)} ثانية ثم أعد إرسال كلمة المرور.`);
+        }
         try {
           let referredById = null;
           if (state.data.referralCode) {
@@ -18740,15 +20142,18 @@ async function startBots(isHotRestart: boolean = false) {
           const hashedPassword = await bcrypt.hash(state.data.password, salt);
 
           // تحقق أن البريد غير مسجل
-          const { data: existing } = await supabase.from("users").select("id, is_verified").eq("email", state.data.email).single();
+          const { data: existing } = await supabase.from("users").select("id, is_verified").eq("email", state.data.email).maybeSingle();
           if (existing?.is_verified) {
             userStates.delete(chatId);
             return userBot!.sendMessage(chatId, "❌ هذا البريد الإلكتروني مسجل مسبقاً. استخدم /start لتسجيل الدخول.");
           }
 
+          // [AGENTS] إعادة التحقق من أهلية الوكيل لحظة الإنشاء
+          const botAgentId = state.data.agentCode ? await agentCore.resolveAgentIdByCode(state.data.agentCode) : null;
+
           let userId: number;
           if (existing && !existing.is_verified) {
-            await supabase.from("users").update({ name: state.data.name, password_hash: hashedPassword, phone: state.data.phone, telegram_chat_id: chatId }).eq("id", existing.id);
+            await supabase.from("users").update({ name: state.data.name, password_hash: hashedPassword, phone: state.data.phone, ...(botAgentId ? { agent_id: botAgentId } : {}) }).eq("id", existing.id);
             userId = existing.id;
           } else {
             const { data: newUser, error } = await supabase.from("users").insert({
@@ -18756,8 +20161,8 @@ async function startBots(isHotRestart: boolean = false) {
               email: state.data.email,
               password_hash: hashedPassword,
               phone: state.data.phone,
-              telegram_chat_id: chatId,
               referred_by_id: referredById,
+              agent_id: botAgentId,
               is_verified: false
             }).select().single();
             if (error) throw error;
@@ -18768,6 +20173,7 @@ async function startBots(isHotRestart: boolean = false) {
           // إرسال OTP للبريد
           const otp = await saveOtp(state.data.email, "verify");
           const sent = await sendOtpEmail(state.data.email, otp, "verify");
+          botOtpLastSent.set(state.data.email, Date.now());
           // [FIX] لا نطبع قيمة OTP في الـ logs
           console.log(`[BOT-REGISTER] OTP sent to ${state.data.email} | delivered=${sent}`);
 
@@ -18784,8 +20190,11 @@ async function startBots(isHotRestart: boolean = false) {
 
       } else if (state.step === "register_otp") {
         const code = text.trim();
+        const otpLocked = botAuthLocked(chatId);
+        if (otpLocked) { userStates.delete(chatId); return userBot!.sendMessage(chatId, `⛔ محاولات كثيرة خاطئة. حاول بعد ${otpLocked} دقيقة.`); }
         const valid = await verifyOtp(state.data.email, code, "verify");
         if (!valid) {
+          if (botAuthFail(chatId)) { userStates.delete(chatId); return userBot!.sendMessage(chatId, "⛔ محاولات كثيرة خاطئة. تم إيقاف المحاولات 15 دقيقة."); }
           return userBot!.sendMessage(chatId, "❌ الرمز غير صحيح أو منتهي الصلاحية. أعد الإدخال أو اكتب /start للبدء من جديد.");
         }
         // تفعيل الحساب
@@ -18794,6 +20203,8 @@ async function startBots(isHotRestart: boolean = false) {
           userStates.delete(chatId);
           return userBot!.sendMessage(chatId, "❌ حدث خطأ. حاول مرة أخرى /start");
         }
+        botAuthFails.delete(chatId);
+        await bindTelegramChat(user.id, chatId); // الربط يتم فقط بعد نجاح التحقق من البريد
         // إحالة
         // [FIX] تحديث referral_count في users و user_stats معاً
         if (user.referred_by_id) {

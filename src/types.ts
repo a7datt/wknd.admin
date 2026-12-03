@@ -146,6 +146,9 @@ export interface PaymentMethod {
   wallet_address: string;
   qr_enabled?: boolean;
   qr_always_open?: boolean;
+  qr_mode?: "auto" | "image";
+  qr_image_url?: string | null;
+  requires_identity?: boolean;
   instructions: string;
   description?: string;
   image_url: string;
@@ -211,6 +214,15 @@ export interface StoreAppearance {
   font_size_subsub: number | null;
   font_size_prod: number | null;
   font_size_pay: number | null;
+  element_colors?: Record<string, string> | null;
+  category_search_enabled?: boolean;
+  floating_support_enabled?: boolean;
+  floating_social_enabled?: boolean;
+  social_links?: { kind: string; url: string; label?: string }[];
+  bottom_nav_style?: "classic" | "modern";
+  header_style?: "classic" | "modern";
+  ui_style?: "classic" | "modern";
+  store_name?: string;
 }
 
 export interface VoucherRedeemViewProps {
